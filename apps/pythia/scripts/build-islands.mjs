@@ -20,17 +20,24 @@ const shims = [
 // randomUUID) + `stream` (via crypto-browserify); the codex graph needs neither, so
 // these aliases are scoped to the khronoton island to keep the codex bundle lean.
 const cryptoShim = join(appDir, "khronoton-ui", "crypto-shim.js");
+// Both islands now need the crypto/stream aliases: codex@1.8.1 pulled in `arbundles`
+// (Arweave permaweb backup) for the codex-island UI, and its web/ESM build still
+// reaches for bare Node `crypto` (createHash/createSign, via Rsa4096Pss.js's RSA-4096
+// signing) and `stream` (its DataItem/Bundle streaming) — the exact same gap
+// khronoton's shared chunk already had a shim for. Reusing the SAME shim files (not
+// island-specific despite the `khronoton-ui/` path) rather than duplicating them.
+const cryptoStreamAlias = {
+  crypto: cryptoShim,
+  "node:crypto": cryptoShim,
+  stream: "stream-browserify",
+  "node:stream": "stream-browserify",
+};
 const islands = [
-  { name: "codex-island", entry: join(appDir, "codex-ui", "index.tsx"), extraAlias: {} },
+  { name: "codex-island", entry: join(appDir, "codex-ui", "index.tsx"), extraAlias: cryptoStreamAlias },
   {
     name: "khronoton-island",
     entry: join(appDir, "khronoton-ui", "index.tsx"),
-    extraAlias: {
-      crypto: cryptoShim,
-      "node:crypto": cryptoShim,
-      stream: "stream-browserify",
-      "node:stream": "stream-browserify",
-    },
+    extraAlias: cryptoStreamAlias,
   },
 ];
 
