@@ -18,7 +18,7 @@
   },
   "dependencies": {
     "@ancientpantheon/codex": "^0.10.0",
-    "@ancientpantheon/khronoton-core": "^0.11.0",
+    "@ancientpantheon/khronoton-core": "^0.31.0",
     "@ancientpantheon/pythia-client": "*",
     "@hono/node-server": "^2.0.0",
     "@noble/curves": "^1.9.7",
@@ -37,6 +37,7 @@
   },
   "license": "UNLICENSED",
   "devDependencies": {
+    "@codemirror/lang-json": "^6.0.2",
     "@types/better-sqlite3": "^7.6.13",
     "@types/libsodium-wrappers": "^0.7.14",
     "@types/react": "^19.2.17",
