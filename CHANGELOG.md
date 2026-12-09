@@ -9,6 +9,59 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.4] — 2026-12-09
+
+### Fixed — the Khronoton metering wrapper silently broke every AUTO-gas cronoton fire
+
+The root cause of the `pyth-flush` backlog (`unflushedDays` growing by one every day for
+months, confirmed live via the "Daily Pyth Flush" cronoton's own Execute Now): the automaton's
+`createClient` metering wrapper (`automaton/khronoton/meteredRuntime.ts`) rebuilt the chain
+client from scratch with exactly three named properties (`dirtyRead`/`submit`/`listen`),
+silently dropping every other `ChainClient` capability the real client provides — including
+`preflightRead` and `getBlockGasLimit`. `executor.ts`'s AUTO-gas path hard-refuses the instant
+`client.preflightRead` is missing ("ChainRuntime.preflightRead is required to auto-size gas for
+an AUTO-gas transaction..."), so any cronoton configured for AUTO-gas has refused on **every
+single fire attempt** through this wrapper — independent of khronoton-core's own version, which
+has correctly provided both capabilities since 0.11.0. `pyth-flush` is one; `dual-link-activate`
+is presumably another.
+
+Fixed by spreading the real client first, then overriding only `submit` (the thing that
+actually needs metering) — every present and future optional `ChainClient` capability now rides
+through untouched. New regression test reproduces the exact gap.
+
+### Fixed — `khronoton-core` bump exposed a silent npm-hoisting break that would have killed the whole automaton
+
+Adopting any `khronoton-core` release past the long-stale committed `^0.11.0` pin (needed to
+get the fix above) produced a working build but a broken `node_modules` layout:
+`@stoachain/kadena-stoic-legacy`, `@stoachain/stoa-core`, and `@ouronet/ouronet-core` landed
+somewhere `khronoton-core`'s own `/blockchain/stoachain` adapter couldn't resolve them from —
+confirmed to throw `Cannot find package '@stoachain/kadena-stoic-legacy'` inside
+`createStoachainRuntime()`, which `startPythiaKhronotonEngine()` swallows and logs, silently
+killing the entire Khronoton tick loop (every cronoton, not just the flush). Verified against
+the real deploy environment (`node:22-alpine`, npm 10.9.8). Fixed by declaring the three
+packages as explicit root-level `devDependencies` so npm hoists them alongside
+`khronoton-core`. Committed pin bumped `^0.11.0` → `^0.31.0`.
+
+### Fixed — `codex@latest` ERESOLVE-failed on every deploy, silently dragging `khronoton-core` down with it
+
+`codex@1.8.1`'s `@ouronet/talos-registry@^2.3.0` peer requirement conflicted with Pythia's
+stale `^1.1.0` pin, failing the deploy script's combined best-effort `npm install
+codex@latest khronoton-core@latest` every time — meaning neither constructor had actually
+advanced past its committed pin in months, regardless of what the admin panel advertised as
+available. Checked Codex's own peer-dependency rationale first: the `^2.3.0` floor is a
+deliberate, confirmed-safe entrypoint rename Pythia never calls, not a Codex-side bug. Pythia's
+own entire usage of `talos-registry` anywhere in the codebase is importing the `surfaceHash`
+string constant for `/healthz` reporting — unchanged across both versions. Bumped the
+committed pins to match (`codex` `^0.10.0` → `^1.8.1`, `talos-registry` `^1.1.0` → `^2.26.0`).
+
+Fallout from the codex bump, found and fixed by actually building in the real deploy
+environment rather than trusting typecheck alone: `codex@1.8.1` pulled in `arbundles`
+(Arweave permaweb backup) for the codex-island UI, whose web/ESM build reaches for bare Node
+`crypto`/`stream`/`events` that the codex-island bundler didn't shim. Reused the existing
+khronoton-island crypto/stream aliases for the codex-island build too, extended the shared
+crypto shim with `createSign`/`createVerify`/`constants`, and added `events` as a real
+devDependency.
+
 ## [3.3.3] — 2026-09-27
 
 ### Fixed — SECURITY/METERING: a FAILED read billed 464x an honest one, over-minting on chain
