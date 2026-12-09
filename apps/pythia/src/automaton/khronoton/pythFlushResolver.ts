@@ -1,6 +1,7 @@
 import { registerServerResolver } from "@ancientpantheon/khronoton-core/server";
 import type { SingleTxResolver } from "@ancientpantheon/khronoton-core/server";
 import type { PythLedger, FlushToken, PythFlushEntry } from "../../pyth/ledger.js";
+import { pythiaSelfConsumer } from "./meteredRuntime.js";
 
 /**
  * Kadena command-value encodings. A RAW JS number is REJECTED inside a Pact command
@@ -77,7 +78,22 @@ export function createPythFlushResolver(ledger: PythLedger): SingleTxResolver {
     kind: "single-tx",
     resolve() {
       const { entries, token } = ledger.beginFlush();
-      return { plan: [token], payload: { entries: entries.map(toChainFlushEntry) } };
+      // `executor` — required by the deployed `PythiaLedgerV4.A_Flush`/
+      // `TS01-C4.PYTHIA|A_Flush` since the 2026-09-22 "patron/executor canon 2.2"
+      // migration (`(executor:string entries:[object{...}])` — executor is now the
+      // FIRST parameter). The cronoton's own keyset guard (`PYTHIA|CRONOTON`) proves
+      // no account, by design (see 22_PYTHIA.pact's `A_Flush` doc comment) — `executor`
+      // is proven SEPARATELY via `DALOS.CAP_EnforceAccountOwnership`, so it must be a
+      // real Ouronet account whose guard the cronoton's signers can satisfy. Pythia's
+      // own self dual-link standard account is that account (same identity
+      // `meterChainRuntime` already attributes her own fires to) — `pythiaSelfConsumer()`
+      // falls back to the `"pythia-self"` label pre-link, which is NOT a real account
+      // and will fail `CAP_EnforceAccountOwnership` on-chain; the cronoton's Pact code
+      // must also be updated to accept this key (see docs/work/pyth-flush/cronoton-guide.md).
+      return {
+        plan: [token],
+        payload: { executor: pythiaSelfConsumer(), entries: entries.map(toChainFlushEntry) },
+      };
     },
     settle(plan) {
       const token = plan[0] as FlushToken | undefined;

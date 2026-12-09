@@ -9,6 +9,7 @@ import {
   createPythFlushResolver,
   registerPythFlushResolver,
 } from "./pythFlushResolver.js";
+import { setPythiaSelfConsumer, PYTHIA_SELF_CONSUMER } from "./meteredRuntime.js";
 
 const tmp: string[] = [];
 function ledgerAt(iso: string): PythLedger {
@@ -18,6 +19,7 @@ function ledgerAt(iso: string): PythLedger {
 }
 afterEach(() => {
   for (const d of tmp.splice(0)) rmSync(d, { recursive: true, force: true });
+  setPythiaSelfConsumer(() => PYTHIA_SELF_CONSUMER); // reset the module-level getter
 });
 
 describe("pyth-flush server resolver", () => {
@@ -64,6 +66,21 @@ describe("pyth-flush server resolver", () => {
     expect(l.total().petitions).toBe(1); // resolve did not mutate
     r.settle(plan);
     expect(l.total().petitions).toBe(0); // settled → drained
+  });
+
+  it("resolve() carries `executor` — the deployed PythiaLedgerV4.A_Flush requires it (patron/executor canon 2.2, CAP_EnforceAccountOwnership) and the on-chain call was rejecting with 'the argument is list but the expected type is string' because nothing supplied it", () => {
+    setPythiaSelfConsumer(() => "₱.test-standard-account");
+    const l = ledgerAt("2026-08-03T08:00:00.000Z");
+    l.recordRead(10);
+    const { payload } = createPythFlushResolver(l).resolve();
+    expect(payload.executor).toBe("₱.test-standard-account");
+  });
+
+  it("falls back to the PYTHIA_SELF_CONSUMER label when Pythia's own self dual-link isn't active yet (consistent with meterChainRuntime's own attribution fallback)", () => {
+    const l = ledgerAt("2026-08-03T08:00:00.000Z");
+    l.recordRead(10);
+    const { payload } = createPythFlushResolver(l).resolve();
+    expect(payload.executor).toBe(PYTHIA_SELF_CONSUMER);
   });
 
   it("registers under the canonical `pyth-flush` name for the tick to find", () => {

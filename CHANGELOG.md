@@ -9,6 +9,35 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.5] — 2026-12-09
+
+### Fixed — `A_Flush` rejected every fire: "the argument is list but the expected type is string"
+
+The real on-chain root cause, found by reading the deployed Pact source directly (not
+through any admin UI): `PythiaLedgerV4.A_Flush` / `TS01-C4.PYTHIA|A_Flush` gained a
+required `executor:string` parameter — now the *first* argument, ahead of `entries` —
+as part of the 2026-09-22 "patron/executor canon 2.2" migration. The deployed signature
+is `(executor:string entries:[object{...}])`; Pythia's resolver has only ever supplied
+`entries`, so the chain bound the entries LIST to the `executor` STRING parameter and
+rejected every single call with a type-check error. This is a different failure from
+(and sits downstream of) 3.3.4's `preflightRead` fix — that one let the fire actually
+reach the chain; this is why it still failed once it did.
+
+Per the deployed module's own doc comment: the cronoton's keyset guard
+(`PYTHIA|CRONOTON`) proves no particular account, by design, so `executor` is proven
+SEPARATELY via `DALOS.CAP_EnforceAccountOwnership` — it must be a real Ouronet account
+whose guard the cronoton's signers can satisfy, not an arbitrary string.
+
+`pythFlushResolver.ts` now supplies `executor: pythiaSelfConsumer()` — Pythia's own
+self dual-link standard account, the same identity `meterChainRuntime` already
+attributes her own fires to. **This still requires an operator-side change the code
+cannot make**: the cronoton's stored Pact code must be updated to accept and pass the
+new `executor` key (e.g. `(ouronet-ns.TS01-C4.PYTHIA|A_Flush (read-msg "executor")
+(read-msg "entries"))`), and its signers may need an additional capability proving
+ownership of that account. **Simulate before Execute Now** — an account/guard mismatch
+is a different on-chain rejection than this one, and worth confirming with chain/Pact
+ownership before firing for real again.
+
 ## [3.3.4] — 2026-12-09
 
 ### Fixed — the Khronoton metering wrapper silently broke every AUTO-gas cronoton fire
