@@ -69,6 +69,16 @@ export function meterChainRuntime(base: ChainRuntime, ledger: PythLedger): Chain
     createClient(url: string): ChainClient {
       const client = base.createClient(url);
       return {
+        // Spread the REAL client first so every capability it provides beyond
+        // dirtyRead/submit/listen — `preflightRead`, `getBlockGasLimit`, and any
+        // future optional `ChainClient` addition — rides through unmetered and
+        // untouched. A hand-picked three-property object here used to silently
+        // drop both: `executor.ts`'s AUTO-gas path hard-refuses every fire with
+        // "ChainRuntime.preflightRead is required..." the instant it's missing,
+        // which is exactly what happened to every AUTO-gas cronoton (including
+        // the live "Daily Pyth Flush") through this wrapper — regardless of the
+        // underlying stoachain adapter implementing it correctly.
+        ...client,
         // Pass-through, UNMETERED — Pythia's own dirty reads are not petitions.
         dirtyRead: (tx) => client.dirtyRead(tx),
         listen: (desc) => client.listen(desc),

@@ -118,4 +118,36 @@ describe("meterChainRuntime", () => {
     await expect(failing.submit(signedTx)).rejects.toThrow("node rejected");
     expect(l.byConsumer()["pythia-self"].failedTransactions).toBe(1);
   });
+
+  it("forwards the real client's OPTIONAL capabilities (preflightRead, getBlockGasLimit) unmetered — losing them silently breaks every AUTO-gas cronoton fire", async () => {
+    // WHY: the real stoachain adapter's `createClient` unconditionally provides
+    // `preflightRead`/`getBlockGasLimit` alongside dirtyRead/submit/listen
+    // (khronoton-core's `blockchain/stoachain.ts`). This wrapper used to
+    // reconstruct the client from scratch with only three named properties,
+    // silently dropping both. `executor.ts`'s AUTO-gas path hard-refuses
+    // ("ChainRuntime.preflightRead is required to auto-size gas...") whenever
+    // `client.preflightRead` is falsy — so every cronoton configured for
+    // AUTO-gas (confirmed live: "Daily Pyth Flush") refused on every single
+    // fire attempt, through this wrapper, regardless of khronoton-core's own
+    // version or the stoachain adapter being perfectly correct underneath.
+    const preflightRead = vi.fn(async () => ({ result: { status: "success" }, gas: 42 }));
+    const getBlockGasLimit = vi.fn(async () => 2_000_000);
+    const ledger = fakeLedger();
+    const runtime = fakeRuntime({});
+    const realCreateClient = runtime.createClient;
+    runtime.createClient = ((url: string) => ({
+      ...(realCreateClient(url) as object),
+      preflightRead,
+      getBlockGasLimit,
+    })) as typeof runtime.createClient;
+
+    const client = meterChainRuntime(runtime, ledger).createClient("url");
+
+    expect(client.preflightRead).toBe(preflightRead);
+    expect(client.getBlockGasLimit).toBe(getBlockGasLimit);
+    await expect(client.preflightRead!({})).resolves.toEqual({
+      result: { status: "success" },
+      gas: 42,
+    });
+  });
 });
