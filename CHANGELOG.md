@@ -9,6 +9,49 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.6] — 2026-12-10
+
+### Added — the `/admin/khronoton` operator console migrated to the packaged chained-authoring surface
+
+The console was still on the single-step `khronoton-core` UI components (`Builder`/
+`CronotonList`/`Detail`) integrated back at khronoton-core 0.6.0 — Pythia has run
+khronoton-core 0.31.0 server-side for weeks without the console adopting any of what it
+now ships: the canonical chain-JSON model, `ChainedBuilder`, a Raw-JSON/download detail
+view, per-step/per-leg run history, and an Import Raw Cronoton path. The concrete gap
+this closes: there was no way to export a stuck cronoton's exact definition as JSON for
+an independent review — exactly what this week's `pyth-flush` incident needed.
+
+- **Backend**: `admin.ts` now mounts the package's chained handlers (create, simulate,
+  step-simulate, run/run-leg history) plus a hand-rolled in-place chained edit (branches
+  single-tx vs. a real multi-step chain, reusing the existing classic edit path for the
+  former rather than duplicating it) and a hand-rolled NDJSON streaming simulate route
+  (no package handler covers streaming) — all behind the same ancient-session gate every
+  other route already uses, never the package's open/trusted-tenant shortcut. A new
+  chain-JSON projection module (`chainJsonProjection.ts`) turns a persisted cronoton (and
+  its step rows, if any) into the canonical `ChainCommitBody`, since the package doesn't
+  ship one. A new `GET /export-all` streams a ZIP of every cronoton's JSON (`archiver`,
+  new dependency).
+- **Frontend**: `ChainedBuilder` replaces the classic `Builder` (mounted in a
+  bounded-height wrapper — the package's documented #1 mount gotcha), a new `Detail`
+  component adds a Raw JSON panel with Copy/Download, paged fire-history export, and
+  (for a chained cronoton) run history grouped by step with per-leg status — the actual
+  "which leg is stuck" diagnostic this topic exists for — and a new Import Raw Cronoton
+  modal (paste/upload → shape-check → signer-key resolution against Pythia's own codex →
+  confirm-gated commit). `CronotonList` is deliberately kept — nothing about it was
+  single-tx-specific.
+- None of Pythia's existing cronotons (`pyth-flush`, `dual-link-activate`,
+  `dual-link-break`) are chained today; this ships the capability, it doesn't restructure
+  existing automation.
+
+Full design/plan/build history: `docs/work/khronoton-ui-chained-migration/`.
+
+Verified: full suite green in the real deploy environment (`node:22-alpine`, npm
+10.9.8) — 729 tests (apps/pythia) + 109 (pythia-client), clean build, clean typecheck.
+**Not yet verified**: an actual live-browser click-through of the new builder/detail/
+import flows — every acceptance criterion a server-side test or careful code trace could
+reach is covered, but nobody has exercised this against a live admin session yet. Do
+that first after this deploys.
+
 ## [3.3.5] — 2026-12-09
 
 ### Fixed — `A_Flush` rejected every fire: "the argument is list but the expected type is string"

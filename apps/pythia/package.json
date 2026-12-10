@@ -1,6 +1,6 @@
 {
   "name": "@ancientpantheon/pythia",
-  "version": "3.3.5",
+  "version": "3.3.6",
   "description": "Pythia gateway service — the private Hono runtime that serves the pooled, failover-safe read API. Deployed, never published.",
   "private": true,
   "type": "module",
@@ -28,6 +28,7 @@
     "@ouronet/talos-registry": "^2.26.0",
     "@stoachain/kadena-stoic-legacy": "^4.4.0",
     "@stoachain/stoa-core": "^4.4.0",
+    "archiver": "^8.0.0",
     "better-sqlite3": "^12.11.1",
     "buffer": "^6.0.3",
     "hono": "^4.12.0",
@@ -38,6 +39,7 @@
   "license": "UNLICENSED",
   "devDependencies": {
     "@codemirror/lang-json": "^6.0.2",
+    "@types/archiver": "^8.0.0",
     "@types/better-sqlite3": "^7.6.13",
     "@types/libsodium-wrappers": "^0.7.14",
     "@types/react": "^19.2.17",

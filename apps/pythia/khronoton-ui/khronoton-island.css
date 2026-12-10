@@ -15,6 +15,23 @@
   --khr-accent-tint: rgba(230, 190, 106, 0.08);
   --khr-radius: 12px;
   --khr-radius-lg: 16px;
+  /* Status colors — the same hexes `/styles.css`'s own status chrome already
+   * uses (`--green`/`--amber`/`--red`, e.g. `.livepill--ok`/`.med-badge--*`),
+   * not the package's blue/orange defaults, so Detail's run-history leg
+   * badges and fire-status chips read as Pythia's own palette, not a
+   * foreign one. The `-bg` tint matches `.med-badge--*`'s own 16%-alpha
+   * convention for the same three colors. */
+  --khr-success: var(--green, #34d17a);
+  --khr-success-bg: rgba(52, 209, 122, 0.16);
+  --khr-error: var(--red, #e55a5a);
+  --khr-error-bg: rgba(229, 90, 90, 0.16);
+  --khr-amber: var(--amber, #e8b64a);
+  --khr-amber-bg: rgba(232, 182, 74, 0.16);
+  /* Monospace text (Raw JSON panel, request keys, etc.) — Pythia's own
+   * monospace stack used everywhere in `/styles.css` (no JetBrains Mono
+   * import here, unlike the package's own default). */
+  --khr-mono: var(--ink-soft, #a9b2c9);
+  --khr-mono-font: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color: var(--ink, #e8ecf6);
   font-size: 14px;
 }

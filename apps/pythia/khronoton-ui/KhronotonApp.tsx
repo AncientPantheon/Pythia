@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
-import { KhronotonProvider, createFetchAdapter } from "@ancientpantheon/khronoton-core/provider";
+import { KhronotonProvider } from "@ancientpantheon/khronoton-core/provider";
 import type { ServerResolverOption } from "@ancientpantheon/khronoton-core/provider";
-import { Builder, CronotonList, Detail, KhronotonUiRoot } from "@ancientpantheon/khronoton-core/ui";
+import { ChainedBuilder, CronotonList, KhronotonUiRoot } from "@ancientpantheon/khronoton-core/ui";
 import type { Access } from "@ancientpantheon/khronoton-core/ui";
+import type { ChainCommitBody } from "@ancientpantheon/khronoton-core/handlers";
 import "@ancientpantheon/khronoton-core/ui.css";
 import "./khronoton-island.css";
+import { createKhronotonAdapter } from "./adapter.js";
+import { Detail } from "./KhronotonDetail.js";
+import { ImportRawCronoton } from "./ImportRawCronoton.js";
 
 /**
  * The Builder's "Server Resolver" dropdown is populated from THIS list — not
@@ -44,13 +48,17 @@ const SERVER_RESOLVER_OPTIONS: ServerResolverOption[] = [
 
 /**
  * Pythia's live Khronoton console — the package's real screens (CronotonList ⇄
- * Detail ⇄ Builder) over the ancient-gated `/admin/khronoton` catch-all (same
- * engine context as the tick loop). The vanilla equivalent of Mnemosyne's
+ * Detail ⇄ ChainedBuilder) over the ancient-gated `/admin/khronoton` catch-all
+ * (same engine context as the tick loop). The vanilla equivalent of Mnemosyne's
  * KhronotonApp: a plain client mount instead of next/dynamic.
  *
- * - Adapter: `createFetchAdapter("/admin/khronoton")` — mutations carry the
- *   `x-khronoton-confirmed` header once {@link onNeedConfirm} resolves; a 401
- *   `admin_confirm_required` re-prompts exactly once (the package's runGated).
+ * - Adapter: `createKhronotonAdapter()` (./adapter.ts) — the package's reference
+ *   fetch adapter plus the chained methods (`commitChain`/`updateChain`/
+ *   `simulateChain`/`simulateChainStream`/`listRuns`/`listRunLegs`) and the
+ *   `pact_code ?? ""` list-row workaround, all living in that module now.
+ *   Mutations carry the `x-khronoton-confirmed` header once {@link onNeedConfirm}
+ *   resolves; a 401 `admin_confirm_required` re-prompts exactly once (the
+ *   package's runGated).
  * - Identity: display-only from Pythia's `/api/me` (the server stamps createdBy).
  * - Theming: `--khr-*` overridden to Pythia's night/gold palette in the island CSS.
  */
@@ -100,6 +108,8 @@ function useConfirmGate(): { gate: ReactElement | null; onNeedConfirm: () => Pro
 export function KhronotonApp(): ReactElement {
   const [screen, setScreen] = useState<Screen>({ view: "list" });
   const [email, setEmail] = useState<string | undefined>(undefined);
+  const [initialDocument, setInitialDocument] = useState<ChainCommitBody | undefined>(undefined);
+  const [showImport, setShowImport] = useState(false);
   const { gate, onNeedConfirm } = useConfirmGate();
 
   useEffect(() => {
@@ -115,33 +125,57 @@ export function KhronotonApp(): ReactElement {
     };
   }, []);
 
-  const adapter = useMemo(() => {
-    const base = createFetchAdapter("/admin/khronoton");
-    // WORKAROUND for a khronoton-core 0.6.0 crash (Pythia's deploy auto-adopts
-    // @latest): the cronoton LIST projection (`listCodexCronotons`) returns only
-    // id/name/schedule_mode/status/next_fire_at/last_fire_at/created_at/
-    // modified_at/created_by — it OMITS `pact_code` — yet the package's own
-    // <CronotonList> renders `pactPreview(row.pact_code)`, which does
-    // `pact_code.replace(/\s+/g, " ")` with no undefined guard. So the whole
-    // Khronoton admin page white-screens ("Cannot read properties of undefined
-    // (reading 'replace')") the moment the list has ≥1 cronoton. Pythia can't
-    // patch the package's component, but it OWNS this adapter — so default
-    // `pact_code` to "" on every list row (the preview then reads "(empty)"
-    // instead of crashing). Forward-compatible: a fixed package that DOES return
-    // pact_code keeps its real value via `?? `. Real fix tracked in
-    // docs/HANDOFF-khronoton-cronotonlist-crash.md (khronoton-core 0.6.1).
-    return {
-      ...base,
-      list: async (query?: Parameters<typeof base.list>[0]) => {
-        const view = await base.list(query);
-        return {
-          ...view,
-          codexCronotons: view.codexCronotons.map((r) => ({ ...r, pact_code: r.pact_code ?? "" })),
-        };
-      },
+  // EDIT mode seed: the builder screen's `editId` (undefined in New mode, in
+  // which case ChainedBuilder mounts with no `initialDocument`). Loaded via
+  // the chain-json projection (T1/T3) rather than the classic `adapter.get`,
+  // matching the Hub's KhronotonEditLoader fetch-then-route pattern — the
+  // canonical chain-JSON is the SAME shape ChainedBuilder's own Raw-JSON
+  // import expects, so it seeds the builder's state directly.
+  const editId = screen.view === "builder" ? screen.editId : undefined;
+  useEffect(() => {
+    if (!editId) {
+      setInitialDocument(undefined);
+      return;
+    }
+    let active = true;
+    setInitialDocument(undefined);
+    fetch(`/admin/khronoton/${encodeURIComponent(editId)}/chain-json`, { credentials: "same-origin" })
+      .then((res) => res.json())
+      .then((body: { ok: true; document: ChainCommitBody; isChained: boolean }) => {
+        if (active) setInitialDocument(body.document);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
     };
-  }, []);
+  }, [editId]);
+
+  const adapter = useMemo(() => createKhronotonAdapter(), []);
   const access: Access = useMemo(() => ({ tier: "admin", email }), [email]);
+
+  // "⬇ Download all" (list screen chrome) — GET /admin/khronoton/export-all
+  // (a ZIP of every cronoton's chain-JSON, mounted by a parallel task) → blob
+  // → a synthetic, revoked-after-click <a download>. Reads the real filename
+  // off Content-Disposition when the server sets one, falling back to a fixed
+  // name otherwise (e.g. if the route 404s before that task lands).
+  const downloadAll = useCallback(() => {
+    fetch("/admin/khronoton/export-all", { credentials: "same-origin" })
+      .then(async (res) => {
+        const blob = await res.blob();
+        const disposition = res.headers.get("content-disposition") ?? "";
+        const match = /filename="?([^";]+)"?/i.exec(disposition);
+        const filename = match?.[1] ?? "khronoton-export.zip";
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      })
+      .catch(() => {});
+  }, []);
 
   return (
     <KhronotonUiRoot className="pyth-khronoton">
@@ -152,12 +186,36 @@ export function KhronotonApp(): ReactElement {
       >
         {gate}
         {screen.view === "list" ? (
-          <CronotonList
-            access={access}
-            onOpen={(id) => setScreen({ view: "detail", id })}
-            onEdit={(id) => setScreen({ view: "builder", editId: id })}
-            onNew={() => setScreen({ view: "builder" })}
-          />
+          <>
+            <div
+              className="pyth-khr-backbar"
+              style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}
+            >
+              <button type="button" className="cxpg-btn" onClick={() => setShowImport(true)}>
+                ⬆ Import Raw Cronoton
+              </button>
+              <button type="button" className="cxpg-btn" onClick={downloadAll}>
+                ⬇ Download all
+              </button>
+            </div>
+            {showImport ? (
+              <ImportRawCronoton
+                onClose={() => setShowImport(false)}
+                onImported={(id) => {
+                  setShowImport(false);
+                  setScreen({ view: "detail", id });
+                }}
+                access={access}
+                onNeedConfirm={onNeedConfirm}
+              />
+            ) : null}
+            <CronotonList
+              access={access}
+              onOpen={(id) => setScreen({ view: "detail", id })}
+              onEdit={(id) => setScreen({ view: "builder", editId: id })}
+              onNew={() => setScreen({ view: "builder" })}
+            />
+          </>
         ) : screen.view === "detail" ? (
           <Detail
             id={screen.id}
@@ -167,16 +225,31 @@ export function KhronotonApp(): ReactElement {
             onNavigateToList={() => setScreen({ view: "list" })}
           />
         ) : (
-          // The package's <Builder> only ever LEAVES the screen via a successful
-          // Commit (its onDone fires with the new/edited id) — it ships no
-          // cancel/back affordance of its own, so opening it (especially to EDIT
-          // an existing cronoton) otherwise strands you with no way out but to
-          // save. Pythia adds its own Back control in the surrounding chrome: it
-          // navigates back to the edited cronoton's detail (or the list, for a
-          // brand-new one), discarding any unsaved edits. NB "Save" is the
-          // package's own Commit button, which lives on the Builder's Execute tab
-          // (the last tab) — it is not missing, just not on every tab.
-          <>
+          // The package's <ChainedBuilder> only ever LEAVES the screen via a
+          // successful Commit (its onDone fires with the new/edited id) — it
+          // ships no cancel/back affordance of its own, so opening it
+          // (especially to EDIT an existing cronoton) otherwise strands you
+          // with no way out but to save. Pythia adds its own Back control in
+          // the surrounding chrome: it navigates back to the edited cronoton's
+          // detail (or the list, for a brand-new one), discarding any unsaved
+          // edits. NB "Save" is the package's own Commit button.
+          //
+          // Bounded-height mount (the package's documented #1 ChainedBuilder
+          // gotcha — it renders `height: 100%` and flex-fills whatever height
+          // it's given, so a `height: auto` ancestor collapses it blank): the
+          // outer div below is a flex column with an explicit, definite
+          // height (`calc(100vh - 200px)`, viewport-relative so it resolves
+          // regardless of the admin shell's own `height: auto` ancestors —
+          // Pythia's admin page is a normal scrolling document, not a fixed
+          // full-page shell, so the simpler calc() bound suffices here rather
+          // than the Hub's `position: fixed; inset: 0` full-page overlay,
+          // which this layout doesn't need), the backbar is a fixed-size flex
+          // item, and the builder's own wrapper is `flex: 1; minHeight: 0` —
+          // the real bound ChainedBuilder needs, no magic pixel height on the
+          // builder itself. 200px is a reasonable estimate for the sticky
+          // header + subhead + backbar chrome above it; the exact figure is
+          // refined by the behavioral DOM check in T7, not required here.
+          <div style={{ display: "flex", flexDirection: "column", height: "calc(100vh - 200px)" }}>
             <div className="pyth-khr-backbar">
               <button
                 type="button"
@@ -188,12 +261,16 @@ export function KhronotonApp(): ReactElement {
                 ← Back{screen.editId ? " (discard unsaved edits)" : ""}
               </button>
             </div>
-            <Builder
-              editId={screen.editId}
-              access={access}
-              onDone={(id) => setScreen(id ? { view: "detail", id } : { view: "list" })}
-            />
-          </>
+            <div style={{ flex: 1, minHeight: 0 }}>
+              <ChainedBuilder
+                key={screen.editId ?? "new"}
+                access={access}
+                onDone={(id) => setScreen(id ? { view: "detail", id } : { view: "list" })}
+                editId={screen.editId}
+                initialDocument={initialDocument}
+              />
+            </div>
+          </div>
         )}
       </KhronotonProvider>
     </KhronotonUiRoot>
