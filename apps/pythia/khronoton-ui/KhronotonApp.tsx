@@ -225,32 +225,56 @@ export function KhronotonApp(): ReactElement {
             onNavigateToList={() => setScreen({ view: "list" })}
           />
         ) : (
-          // The package's <ChainedBuilder> only ever LEAVES the screen via a
-          // successful Commit (its onDone fires with the new/edited id) — it
-          // ships no cancel/back affordance of its own, so opening it
-          // (especially to EDIT an existing cronoton) otherwise strands you
-          // with no way out but to save. Pythia adds its own Back control in
-          // the surrounding chrome: it navigates back to the edited cronoton's
-          // detail (or the list, for a brand-new one), discarding any unsaved
-          // edits. NB "Save" is the package's own Commit button.
+          // FULL-PAGE authoring overlay — mirrors the Hub's PackagedChainBuilder:
+          // a `position: fixed; inset: 0` layer ABOVE the admin shell, so the
+          // builder takes the whole viewport and the left nav/menu is hidden
+          // (replacing the old cramped `calc(100vh - 200px)` box wedged next to
+          // the menu). It's a definite-height flex column (`inset: 0`): the top
+          // bar is `flex: 0 0 auto`, the builder region `flex: 1; minHeight: 0`
+          // — the bounded-height ancestor ChainedBuilder requires (it renders
+          // `height: 100%` and collapses blank without one). The package's
+          // Commit ("Save changes") is the only commit path; Pythia supplies the
+          // Back control (no cancel/back ships in the package), discarding edits.
           //
-          // Bounded-height mount (the package's documented #1 ChainedBuilder
-          // gotcha — it renders `height: 100%` and flex-fills whatever height
-          // it's given, so a `height: auto` ancestor collapses it blank): the
-          // outer div below is a flex column with an explicit, definite
-          // height (`calc(100vh - 200px)`, viewport-relative so it resolves
-          // regardless of the admin shell's own `height: auto` ancestors —
-          // Pythia's admin page is a normal scrolling document, not a fixed
-          // full-page shell, so the simpler calc() bound suffices here rather
-          // than the Hub's `position: fixed; inset: 0` full-page overlay,
-          // which this layout doesn't need), the backbar is a fixed-size flex
-          // item, and the builder's own wrapper is `flex: 1; minHeight: 0` —
-          // the real bound ChainedBuilder needs, no magic pixel height on the
-          // builder itself. 200px is a reasonable estimate for the sticky
-          // header + subhead + backbar chrome above it; the exact figure is
-          // refined by the behavioral DOM check in T7, not required here.
-          <div style={{ display: "flex", flexDirection: "column", height: "calc(100vh - 200px)" }}>
-            <div className="pyth-khr-backbar">
+          // EDIT-MODE MOUNT GATE (the fix for the blank Step 0 — no pact code,
+          // no server resolver): ChainedBuilder seeds its state from
+          // `initialDocument` in a ONE-SHOT `useState` initializer (khronoton-core
+          // 0.31.0 dist/ui/index.js) — it reads the prop ONCE at mount and
+          // ignores every later change. Pythia loads the chain-JSON ASYNC after
+          // the screen switches, so mounting the builder immediately (as before)
+          // seeded it EMPTY and the document that arrived a tick later was
+          // dropped → an editable-but-blank cronoton. So in edit mode we don't
+          // mount the builder until `initialDocument` has loaded (fetch-then-
+          // mount, exactly like the Hub's KhronotonEditLoader); New mode (no
+          // editId) mounts immediately with no document. The Back control lives
+          // OUTSIDE the gate, so a slow/failed load never strands the operator.
+          <div
+            style={{
+              position: "fixed",
+              inset: 0,
+              zIndex: 50,
+              background: "var(--khr-bg, #080b16)",
+              display: "flex",
+              flexDirection: "column",
+            }}
+          >
+            {/* Pact-editor fill-height override — @uiw/react-codemirror injects a
+                `.cm-theme { height: auto }` div inside the Pact pane, so the
+                CodeMirror editor collapses to ~one line against it; force it to
+                100% inside the Pact pane only. khronoton-core 0.31.0's ui.css
+                still omits this — same override the Hub's PackagedChainBuilder
+                carries; remove once the package ships it. */}
+            <style>{`[data-testid="chained-builder-pane-pact"] .cm-theme { height: 100%; }`}</style>
+            <div
+              style={{
+                flex: "0 0 auto",
+                display: "flex",
+                alignItems: "center",
+                gap: 14,
+                padding: "10px 16px",
+                borderBottom: "1px solid var(--khr-border, #24304f)",
+              }}
+            >
               <button
                 type="button"
                 className="cxpg-btn"
@@ -260,15 +284,32 @@ export function KhronotonApp(): ReactElement {
               >
                 ← Back{screen.editId ? " (discard unsaved edits)" : ""}
               </button>
+              <span
+                style={{
+                  fontSize: 11,
+                  textTransform: "uppercase",
+                  letterSpacing: "0.08em",
+                  color: "var(--khr-text-dim, #8a93ad)",
+                }}
+              >
+                {screen.editId ? "Edit Cronoton" : "New Cronoton"}
+              </span>
             </div>
-            <div style={{ flex: 1, minHeight: 0 }}>
-              <ChainedBuilder
-                key={screen.editId ?? "new"}
-                access={access}
-                onDone={(id) => setScreen(id ? { view: "detail", id } : { view: "list" })}
-                editId={screen.editId}
-                initialDocument={initialDocument}
-              />
+            <div style={{ flex: 1, minHeight: 0, padding: "10px 16px 16px", boxSizing: "border-box" }}>
+              {screen.editId && !initialDocument ? (
+                <div style={{ padding: "24px", color: "var(--khr-text-dim, #8a93ad)", fontSize: 13 }}>
+                  Loading cronoton…
+                </div>
+              ) : (
+                <ChainedBuilder
+                  key={screen.editId ?? "new"}
+                  access={access}
+                  onDone={(id) => setScreen(id ? { view: "detail", id } : { view: "list" })}
+                  editId={screen.editId}
+                  initialDocument={initialDocument}
+                  paneMaxWidth={1200}
+                />
+              )}
             </div>
           </div>
         )}

@@ -9,6 +9,33 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.7] — 2026-12-12
+
+### Fixed — the `/admin/khronoton` chained editor opened blank and cramped
+
+Two defects in the v3.3.6 chained-authoring migration, both in the island host
+(`khronoton-ui/KhronotonApp.tsx`), surfaced while trying to inspect the stuck
+`Daily Pyth Flush` cronoton:
+
+- **Editing an existing cronoton showed an empty Step 0** — no Pact code, no server
+  resolver — even though the list clearly renders the cronoton's operation. Root cause
+  was a mount-timing race, not the projection (which was correct): `ChainedBuilder`
+  seeds its state from `initialDocument` in a **one-shot `useState` initializer**
+  (khronoton-core 0.31.0) — it reads the prop once at mount and ignores later changes.
+  The host mounted the builder immediately and fetched the chain-JSON afterward, so the
+  builder seeded **empty** and the document that arrived a tick later was dropped. Fix:
+  in edit mode the builder no longer mounts until `initialDocument` has loaded
+  (fetch-then-mount, mirroring the Hub's `KhronotonEditLoader`); New mode still mounts
+  immediately. Once seeded from the loaded document, both the step's Pact code and the
+  `serverResolver` (e.g. `pyth-flush`) populate — the builder already maps them.
+- **The builder opened cramped next to the admin menu** instead of taking the screen.
+  It now mounts as a full-page `position: fixed; inset: 0` overlay above the admin shell
+  (the nav is hidden; a Back control is the way out), with the package's per-pane cap
+  widened (`paneMaxWidth = 1200`) and the Pact-editor `.cm-theme` fill-height override —
+  matching the Hub's `PackagedChainBuilder` surface.
+
+No server/engine or on-chain behaviour changed — island UI only.
+
 ## [3.3.6] — 2026-12-10
 
 ### Added — the `/admin/khronoton` operator console migrated to the packaged chained-authoring surface
