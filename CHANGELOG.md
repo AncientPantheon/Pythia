@@ -9,6 +9,27 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.8] — 2026-12-13
+
+### Fixed — the Codex console's "Blockchain Accounts" was blank (no seed/key surface)
+
+The embedded Codex UI (`codex-ui/CodexShell.tsx`) mounted a bare `<CodexTabs/>`. Since the
+codex 1.x "Class-IA" restructure, Seed Words / Pure Key Pairs / Stoa Accounts are no longer
+top-level tabs — they live under `ChainwebPanel`, which the consumer must inject into Class 2
+via `foreignChains` + `foreignChainPanels`. With nothing injected, the "Blockchain Accounts"
+tab rendered `ForeignChainsTab`'s "No foreign chains." empty state and exposed **no** key/seed
+management at all — so there was no way to inspect which signing keys the codex actually holds.
+
+- Wire the Stoa-Chainweb panel into `CodexTabs` (`foreignChains: ["chainweb"]`,
+  `foreignChainPanels: { chainweb: ChainwebPanel }`, label "Stoa-Chainweb") — mirrors the Hub's
+  `CodexDropIn`. Deliberately **not** `CodexTabsWired` (which also mounts `ArweavePanel`, needing
+  Arweave provider/gateway seams Pythia doesn't wire). Blockchain Accounts now lists the codex's
+  seeds, pure keypairs, and Stoa accounts.
+
+Island UI only — no server/engine change. (Known follow-up: the OuronetUI codex also surfaces
+dedicated "Codex ID" and "Secret Health" top-level views, which the package assembles from
+separate primitives — not yet mirrored here.)
+
 ## [3.3.7] — 2026-12-12
 
 ### Fixed — the `/admin/khronoton` chained editor opened blank and cramped
