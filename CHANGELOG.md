@@ -9,6 +9,35 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.9] — 2026-12-21
+
+### Fixed — the Daily Pyth Flush wedged forever after a landed-but-timed-out fire
+
+`A_Flush` is all-or-nothing and the contract rejects any update to a day already **sealed**
+on-chain. The flush builder (`PythLedger.beginFlush`) sent every local day-bucket and only
+drained a day after a *confirmed* success (`commitFlush`). So when a flush tx **landed on
+chain but its confirmation never arrived** — a 504 gateway timeout on 2026-12-16 sealed day
+137 (2026-12-15) on-chain, but Pythia saw the fire as failed — the sealed day was never
+drained locally. Every subsequent flush re-sent it with `iz-complete: true`, the contract
+rejected the whole batch (`"Pyth flush batch invalid or exceeds max 1000 entries per tx"`),
+nothing drained, and the flush self-wedged: 6 days of metering (Dec-16 → Dec-21) piled up
+behind one stale day with no way to self-heal.
+
+- **New seal reconciler** (`pyth/sealReconciler.ts`): a keyless `/local` read of the on-chain
+  `last-day` + each flushable local day's `iz-sealed` flag, which prunes any already-sealed
+  day from the ledger (`PythLedger.pruneSealedDays`). `beginFlush` then only ever sends
+  unsealed/absent days, so the batch is always valid.
+- **Wired at boot + a 30-min timer** (composition root, chained after the epoch read). Boot
+  clears any existing wedge the moment a fixed build comes up; the timer means a future
+  landed-but-unconfirmed flush self-heals before the next daily fire. Reads only, best-effort
+  — matches `pyth/epochReader.ts`'s dial/failover plumbing. The handoff
+  (`docs/HANDOFF-pythia-khronoton-flush.md`) always specified reading `last-day`/`iz-sealed`
+  to skip sealed days; this implements it.
+
+Pruning a sealed day loses nothing recoverable: the day is closed on-chain for good, and new
+reads only ever land on today's bucket. No over-mint, no double-count — purely the local
+flush-queue reconciling to on-chain truth.
+
 ## [3.3.8] — 2026-12-13
 
 ### Fixed — the Codex console's "Blockchain Accounts" was blank (no seed/key surface)

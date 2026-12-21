@@ -66,6 +66,7 @@ import { statsMiddleware } from "./stats/middleware.js";
 import { PythLedger } from "./pyth/ledger.js";
 import { PythEpochStore } from "./pyth/epoch.js";
 import { createEpochReader } from "./pyth/epochReader.js";
+import { createSealReconciler } from "./pyth/sealReconciler.js";
 import { checkPactNamesExist, formatExistenceReport } from "./pact/existenceCheck.js";
 import { recordPactExistence } from "./pact/surface.js";
 import { pythMeterMiddleware } from "./pyth/meter.js";
@@ -350,7 +351,21 @@ void detectEgressIp();
 // Read + cache the ledger epoch from chain once at boot (best-effort, non-fatal). Uses
 // the node pool's read path; the ledger already serves day ordinals off the default
 // until this lands. Surfaced in the admin (StoaChain Earnings).
-void pythEpoch.resolve(createEpochReader(nodePool));
+//
+// Then run the SEAL RECONCILER: prune any local day already SEALED on-chain so a flush
+// whose tx landed-but-timed-out (e.g. a 504) self-heals instead of wedging the batch
+// forever (the contract rejects a sealed-day update, and A_Flush is all-or-nothing). See
+// pyth/sealReconciler.ts. Chained after the epoch read so day ordinals use the on-chain
+// anchor (the fallback matches chain anyway), then repeated on a timer — the flush is
+// daily, so a 30-minute cadence keeps the ledger clean well before the next 23:30 fire.
+// Reads only; best-effort; a failure just retries next tick.
+const reconcileSealedDays = createSealReconciler(pythLedger, nodePool);
+void pythEpoch
+  .resolve(createEpochReader(nodePool))
+  .then(() => reconcileSealedDays())
+  .catch(() => {});
+const SEAL_RECONCILE_INTERVAL_MS = 30 * 60 * 1000;
+setInterval(() => void reconcileSealedDays(), SEAL_RECONCILE_INTERVAL_MS).unref?.();
 
 // BOOT-TIME EXISTENCE CHECK over every Pact name this service calls.
 //

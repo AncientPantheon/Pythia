@@ -307,6 +307,44 @@ export class PythLedger {
     return n;
   }
 
+  /** The flushable (ordinal ≥ 1) day ordinals currently held, ascending. The seal
+   *  reconciler (pyth/sealReconciler.ts) reads these, asks the chain which are already
+   *  sealed, and prunes those via {@link pruneSealedDays}. */
+  flushableDayOrdinals(): number[] {
+    const epoch = this.epochMs();
+    const ords: number[] = [];
+    for (const key of this.days.keys()) {
+      const ord = dayOrdinal(key, epoch);
+      if (ord >= 1) ords.push(ord);
+    }
+    return ords.sort((a, b) => a - b);
+  }
+
+  /**
+   * Drop any local day-bucket whose on-chain row is already SEALED — the self-heal for a
+   * flush whose tx LANDED on-chain but whose confirmation never arrived (e.g. a 504
+   * gateway timeout), so {@link commitFlush} never drained it. Such a stale bucket is
+   * re-sent with `iz-complete: true` on every subsequent flush, and the contract rejects
+   * any update to a sealed day — which rejects the WHOLE batch (A_Flush is all-or-nothing),
+   * wedging the flush forever. A sealed day is closed on-chain for good, and new reads only
+   * ever land on today's bucket (see {@link recordRead}), so dropping a sealed day's stale
+   * local remainder loses nothing recoverable. `isSealed` is keyed by day ordinal; returns
+   * the pruned day keys and persists when anything was removed.
+   */
+  pruneSealedDays(isSealed: (dayOrdinal: number) => boolean): string[] {
+    const epoch = this.epochMs();
+    const removed: string[] = [];
+    for (const key of [...this.days.keys()]) {
+      const ord = dayOrdinal(key, epoch);
+      if (ord >= 1 && isSealed(ord)) {
+        this.days.delete(key);
+        removed.push(key);
+      }
+    }
+    if (removed.length > 0) this.persist();
+    return removed;
+  }
+
   /**
    * Snapshot the current day-buckets into `entries[]` for one A_Flush, WITHOUT
    * mutating the ledger (the drain model: the live buckets keep accumulating; only a
