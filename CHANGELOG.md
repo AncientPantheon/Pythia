@@ -9,6 +9,30 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.12] — 2026-12-25
+
+### Added — the federated mempool viewer
+
+Checkpoint of topic 2 (`fleet-mempool-observer`) of the `fleet-broadcast` project
+(`docs/work/fleet-mempool-observer/design.md`). `broadcast()` (v3.3.11) recorded which
+target node accepted each request key, but nothing ever looked at that record again —
+no way to see, fleet-wide, which keys are pending, mined, or stuck.
+
+- New `MempoolObserver` (`broadcast/mempoolObserver.ts`): a periodic background tick
+  (mirrors `TxTracker`'s own pattern, deliberately not reusing it — `TxTracker` is
+  billing-shaped, deletes on resolution, and has no per-node concept) that polls every
+  unresolved placement via the existing `pollConfirmations` primitive and keeps a live
+  per-key status: `pending`, `mined`, or `piling-up` (still pending after 5 minutes,
+  matching `TxTracker`'s own timeout constant).
+- New `GET /admin/mempool` (ancient-gated) — the full per-node breakdown — and a new
+  "Mempool" sub-tab on the StoaChain connectors admin page, auto-refreshing every 15s.
+- New `GET /api/mempool` (public) — aggregate per-pool totals only, mirroring `/api/pools`'s
+  existing convention of never leaking an individual node URL or request key.
+
+`PlacementStore` gains `all()` to enumerate every recorded key. No change to `send()`,
+`broadcast()`, or any topic-1 file — confirmed by diff. `pythia-client` is untouched this
+release (no client-side change).
+
 ## [3.3.11] — 2026-12-25
 
 ### Added — `POST /stoachain/broadcast`: partitioned, gas-aware fan-out across the whole node fleet

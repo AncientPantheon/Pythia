@@ -41,4 +41,25 @@ describe("PlacementStore", () => {
     const store = new PlacementStore({ filePath: path() });
     expect(store.get("never-recorded")).toBeUndefined();
   });
+
+  it("all() returns every recorded key with its own placements/placedAt after two record() calls", () => {
+    const store = new PlacementStore({ filePath: path() });
+    const placementsA: PlacementRecord[] = [{ targetId: "node-a", url: "https://a", pool: "upload" }];
+    const placementsB: PlacementRecord[] = [{ targetId: "node-b", url: "https://b", pool: "observation" }];
+
+    store.record("req-key-a", placementsA);
+    store.record("req-key-b", placementsB);
+    const all = store.all();
+
+    expect(Object.keys(all).sort()).toEqual(["req-key-a", "req-key-b"]);
+    expect(all["req-key-a"].placements).toEqual(placementsA);
+    expect(all["req-key-b"].placements).toEqual(placementsB);
+    expect(all["req-key-a"].placedAt).toBe(store.get("req-key-a")?.placedAt);
+    expect(all["req-key-b"].placedAt).toBe(store.get("req-key-b")?.placedAt);
+  });
+
+  it("all() on a fresh store with nothing recorded returns {}", () => {
+    const store = new PlacementStore({ filePath: path() });
+    expect(store.all()).toEqual({});
+  });
 });

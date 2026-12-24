@@ -239,6 +239,7 @@ const VIEW_LOADERS = {
     loadHubNodes();
     loadTxSenders();
     renderStoachainRules();
+    loadMempool();
   },
   "update-deploy": () => {
     loadVersionNetwork();
@@ -257,7 +258,7 @@ const VIEW_LOADERS = {
 // of truth for the active view, at every tier). `default` is the sub-tab a bare view
 // URL (`#connectors/stoachain`) resolves to — deterministic, never last-used state.
 const VIEW_SUBTABS = {
-  "connectors/stoachain": { tabs: ["feed", "observation", "upload", "rules"], default: "feed" },
+  "connectors/stoachain": { tabs: ["feed", "observation", "upload", "rules", "mempool"], default: "feed" },
 };
 
 // Legacy (topic-2) flat hashes → their new nested homes, so old bookmarks land.
@@ -822,6 +823,61 @@ async function loadHubNodes() {
     const res = await fetch("/admin/hub-nodes", { headers: { accept: "application/json" } });
     if (!res.ok) return;
     renderHubNodes(el, await res.json());
+  } catch {
+    /* leave as-is */
+  }
+}
+
+// ── mempool (per-node, per-request-key placement/confirmation status) ─────────
+const MEMPOOL_DOT_COLOR = { mined: "green", pending: "amber", "piling-up": "red" };
+
+function renderMempool(el, snapshot) {
+  el.textContent = "";
+  if (!snapshot || !Array.isArray(snapshot.keys) || snapshot.keys.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "panel-note";
+    empty.textContent = "No broadcast activity yet.";
+    el.appendChild(empty);
+    return;
+  }
+  for (const k of snapshot.keys) {
+    const row = document.createElement("div");
+    row.className = "hubnode";
+
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    dot.setAttribute("data-color", MEMPOOL_DOT_COLOR[k.status] || "grey");
+    dot.title = k.status;
+
+    const main = document.createElement("span");
+    main.className = "hubnode-main";
+    const key = document.createElement("span");
+    key.className = "hubnode-ip";
+    key.textContent = k.requestKey;
+    const poolTarget = document.createElement("span");
+    poolTarget.className = "hubnode-url";
+    poolTarget.textContent = `${k.pool} · ${k.targetId}`;
+    main.append(key, poolTarget);
+
+    const meta = document.createElement("span");
+    meta.className = "hubnode-meta";
+    const placed = document.createElement("span");
+    placed.className = "hubnode-op";
+    placed.textContent = k.placedAt ? new Date(k.placedAt).toLocaleString() : "—";
+    meta.appendChild(placed);
+
+    row.append(dot, main, meta);
+    el.appendChild(row);
+  }
+}
+
+async function loadMempool() {
+  const el = document.getElementById("mempool-view");
+  if (!el) return;
+  try {
+    const res = await fetch("/admin/mempool", { headers: { accept: "application/json" } });
+    if (!res.ok) return;
+    renderMempool(el, await res.json());
   } catch {
     /* leave as-is */
   }
@@ -2122,5 +2178,8 @@ loadVersion(); // fill the brand's version chip + automaton liveness from /healt
 // Keep the automaton "green check" fresh so the header tracks the automaton going
 // live (self-connector linked, verifier added) without a page reload.
 setInterval(loadVersion, 20000);
+// Keep the mempool viewer fresh so a key shows mined on the next tick, without a
+// page reload needed.
+setInterval(loadMempool, 15000);
 applyGate(); // render the "checking…" state before /api/me resolves
 loadMe();

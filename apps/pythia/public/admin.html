@@ -103,6 +103,7 @@
                 <button type="button" class="subtab" data-subtab="observation">Observation Pool</button>
                 <button type="button" class="subtab" data-subtab="upload">Upload Pool</button>
                 <button type="button" class="subtab" data-subtab="rules">Routing Rules</button>
+                <button type="button" class="subtab" data-subtab="mempool">Mempool</button>
               </div>
 
               <div class="subpanel" data-subpanel="feed">
@@ -164,6 +165,12 @@
               <div class="subpanel" data-subpanel="rules" hidden>
                 <!-- The StoaChain routing rule-book, filled by renderStoachainRules(). -->
                 <div id="stoachain-rules"></div>
+              </div>
+
+              <div class="subpanel" data-subpanel="mempool" hidden>
+                <h3>Mempool</h3>
+                <p class="panel-note">Every request key <code>broadcast()</code> has placed on the fleet, and its current status — pending, mined, or piling up (still pending after 5 minutes). Refreshes automatically; no page reload needed.</p>
+                <div id="mempool-view" class="hub-nodes"></div>
               </div>
             </section>
 

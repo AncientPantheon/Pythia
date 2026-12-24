@@ -46,6 +46,8 @@ import { collectOrganVersions } from "./admin/organVersions.js";
 import { PYTHIA_VERSION } from "./version.js";
 import { TxSenderStore } from "./txsenders/store.js";
 import { PlacementStore } from "./broadcast/placements.js";
+import { MempoolObserver } from "./broadcast/mempoolObserver.js";
+import { registerMempoolPublic } from "./routes/mempoolPublic.js";
 import { loadConfigFromDisk } from "./config/index.js";
 import { loadHubConfig, HubServiceClient } from "./hub/serviceClient.js";
 import { detectEgressIp, cachedEgressIp } from "./hub/egressIp.js";
@@ -73,7 +75,7 @@ import { checkPactNamesExist, formatExistenceReport } from "./pact/existenceChec
 import { recordPactExistence } from "./pact/surface.js";
 import { pythMeterMiddleware } from "./pyth/meter.js";
 import { TxTracker } from "./pyth/txTracker.js";
-import { pollExecution } from "./reads/index.js";
+import { pollConfirmations, pollExecution } from "./reads/index.js";
 import { SlotUsageMeter } from "./stats/slotUsage.js";
 import { UsageReporter } from "./stats/usageReporter.js";
 
@@ -196,6 +198,28 @@ export const txSenderStore = new TxSenderStore({
 // fleet-mempool-observer / mempool-reconciliation topics, nothing here yet.
 export const placementStore = new PlacementStore({
   filePath: process.env.BROADCAST_PLACEMENTS_FILE || "./pythia-broadcast-placements.json",
+});
+
+// The mempool observer: a background poller over the placements recorded above,
+// serving a live per-node snapshot (pending/mined/piling-up) to the admin viewer
+// and the public per-pool-totals endpoint, never blocking a request on a live
+// poll (see docs/work/fleet-mempool-observer/design.md).
+export const mempoolObserver = new MempoolObserver({
+  placements: placementStore,
+  poll: async (keys) => {
+    const pair = nodePool.pickReadPair();
+    if (!pair) return new Map();
+    const polled = await pollConfirmations(
+      { requestKeys: keys, chainId: 0, finalityDepth: loadConfigFromDisk().finalityDepth },
+      { primary: pair.primary, fallback: pair.fallback },
+    );
+    return new Map(
+      Object.entries(polled.results).map(([k, v]) => [
+        k,
+        { final: v.status === "final", blockHeight: v.blockHeight },
+      ]),
+    );
+  },
 });
 
 // The verifier registry: the ancient-admin-curated Apollo-ownership verify
@@ -507,6 +531,10 @@ registerPyth(app, pythLedger);
 // double-counts it. See routes/pythReport.ts + pyth/reporters.ts.
 registerPythReport(app, { ledger: pythLedger, resolveConsumer, reporters: pythReporters });
 registerPools(app, { pool: nodePool, txSenders: txSenderStore });
+// Public per-pool mempool totals only — never an individual node URL or
+// request key (see docs/work/fleet-mempool-observer/design.md's `/api/pools`
+// precedent for the same aggregate-only shape).
+registerMempoolPublic(app, { observer: mempoolObserver });
 // Connector-linking ownership verification (keyless Apollo-half proof). Reads the
 // half's on-chain pubkey — preferring the operator's own Upload-Pool nodes as the
 // trust anchor, hub read pool as fallback — and verifies the browser's signature.
@@ -540,6 +568,11 @@ nodePool.start();
 
 // Begin the tx-outcome resolution loop (records execution-level send metrics).
 txTracker.start();
+
+// Begin the mempool observer's periodic resolution loop (see `mempoolObserver`
+// above) — serves the admin viewer + public per-pool-totals endpoint from a
+// cache, never a live poll per request.
+mempoolObserver.start();
 
 // Begin the ~60s usage-report loop (drains the slot window → hub; toggle-gated).
 usageReporter.start();
@@ -662,6 +695,9 @@ if (oidcConfig) {
         return selfConnectorStatus();
       },
     },
+    // The "Mempool" panel: full per-node request-key breakdown from the
+    // background observer's cached snapshot (never a live poll per request).
+    mempool: { list: () => Promise.resolve(mempoolObserver.snapshot()) },
   });
   // On-box blue-green Deploy API (Update & Deploy panel backend): ancient-gated,
   // same OIDC config as the rest of the admin surface. See ./routes/adminDeploy.ts.

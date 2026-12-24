@@ -8,6 +8,7 @@ import { signSession } from "./session.js";
 import { ConnectorStore } from "../connectors/store.js";
 import type { OidcConfig } from "./oidcConfig.js";
 import type { SelfConnectorStatus, SelfConnectorHalfView } from "./routes.js";
+import type { MempoolSnapshot } from "../broadcast/mempoolObserver.js";
 import { ensureSodiumReady, parseMasterKey } from "../codex/vault.js";
 import { SealedStore } from "../codex/sealedStore.js";
 import { SelfApolloVault } from "../automaton/selfApollo.js";
@@ -540,5 +541,74 @@ describe("admin /admin/self-connector — REAL SelfApolloVault + SelfConnectorLo
     const afterStatus = (await after.json()) as SelfConnectorStatus;
     expect(afterStatus.maskedSecret).toBe(linked.maskedSecret);
     expect(afterStatus.maskedSecret).not.toBe(rawSecret);
+  });
+});
+
+describe("admin GET /admin/mempool — MempoolAdminControls extra", () => {
+  const SECRET = "unit-test-session-secret-at-least-32-chars";
+  const tmpDirs: string[] = [];
+  afterEach(() => {
+    for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  function scratch(): string {
+    const d = mkdtempSync(join(tmpdir(), "pyth-mempool-"));
+    tmpDirs.push(d);
+    return d;
+  }
+
+  const SNAPSHOT: MempoolSnapshot = {
+    keys: [
+      {
+        requestKey: "req-1",
+        status: "pending",
+        targetId: "94.143.143.207",
+        url: "https://94.143.143.207:1848",
+        pool: "upload",
+        placedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ],
+    totals: {
+      upload: { pending: 1, mined: 0, pilingUp: 0 },
+      observation: { pending: 0, mined: 0, pilingUp: 0 },
+    },
+  };
+
+  function makeApp() {
+    const app = new Hono();
+    const dir = scratch();
+    registerAdmin(
+      app,
+      { sessionSecret: SECRET } as OidcConfig,
+      new ConnectorStore({ filePath: join(dir, "conn.json") }),
+      { mempool: { list: async () => SNAPSHOT } },
+    );
+    return app;
+  }
+
+  async function ancientCookie(): Promise<string> {
+    const t = await signSession({ sub: "u1", roles: ["ancient"], name: "Ancient" }, SECRET);
+    return `pythia_admin_session=${t}`;
+  }
+
+  it("401s when no session cookie is present at all", async () => {
+    const res = await makeApp().request("/admin/mempool");
+    expect(res.status).toBe(401);
+  });
+
+  it("403s a non-ancient session", async () => {
+    const t = await signSession({ sub: "u2", roles: ["modern"], name: "Modern" }, SECRET);
+    const res = await makeApp().request("/admin/mempool", {
+      headers: { cookie: `pythia_admin_session=${t}` },
+    });
+    expect(res.status).toBe(403);
+  });
+
+  it("returns the fake's list() snapshot as JSON for an ancient session", async () => {
+    const res = await makeApp().request("/admin/mempool", {
+      headers: { cookie: await ancientCookie() },
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(SNAPSHOT);
   });
 });

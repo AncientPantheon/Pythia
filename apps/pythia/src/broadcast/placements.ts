@@ -12,7 +12,7 @@ export interface PlacementRecord {
   pool: string;
 }
 
-interface PlacementEntry {
+export interface PlacementEntry {
   placements: PlacementRecord[];
   placedAt: string;
 }
@@ -61,5 +61,11 @@ export class PlacementStore {
   /** The recorded placement(s) for a request key, or undefined if never recorded. */
   get(requestKey: string): PlacementEntry | undefined {
     return this.entries[requestKey];
+  }
+
+  /** Every recorded request key and its placement(s) — a shallow copy so a
+   * caller can't mutate internal state. */
+  all(): Record<string, PlacementEntry> {
+    return { ...this.entries };
   }
 }

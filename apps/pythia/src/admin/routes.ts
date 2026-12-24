@@ -18,6 +18,7 @@ import type { TxSenderStore } from "../txsenders/store.js";
 import type { VerifierStore } from "../verifiers/store.js";
 import type { SecurityStatus } from "./settingsStore.js";
 import type { EnrichedNode } from "../hub/hubNodes.js";
+import type { MempoolSnapshot } from "../broadcast/mempoolObserver.js";
 
 // The verified admin session is exposed to gated handlers via the Hono context.
 declare module "hono" {
@@ -221,6 +222,12 @@ export interface HubNodesControls {
   list(): Promise<EnrichedNode[]>;
 }
 
+/** Ancient-gated full per-node mempool breakdown (`GET /admin/mempool`) — see
+ * `MempoolObserver` (`apps/pythia/src/broadcast/mempoolObserver.ts`). */
+export interface MempoolAdminControls {
+  list(): Promise<MempoolSnapshot>;
+}
+
 /** The installed-vs-available version readout the Update & Deploy panel shows:
  * what's running vs what a deploy would build (the repo's `main`). */
 export interface VersionInfoControls {
@@ -294,6 +301,7 @@ export interface AdminExtras {
   hubNodes?: HubNodesControls;
   versionInfo?: VersionInfoControls;
   selfConnector?: SelfConnectorAdminControls;
+  mempool?: MempoolAdminControls;
 }
 
 export function registerAdmin(
@@ -303,8 +311,17 @@ export function registerAdmin(
   extras: AdminExtras = {},
 ): void {
   const gate = createAdminGate(cfg);
-  const { hubAdmin, txSenders, verifiers, pyth, security, hubNodes, versionInfo, selfConnector } =
-    extras;
+  const {
+    hubAdmin,
+    txSenders,
+    verifiers,
+    pyth,
+    security,
+    hubNodes,
+    versionInfo,
+    selfConnector,
+    mempool,
+  } = extras;
 
   app.get("/admin/login", async (c) => {
     const { discovery } = await getDiscovery(cfg.issuer);
@@ -628,6 +645,11 @@ export function registerAdmin(
     // Every advertised hub node, probed for reachability from Pythia's vantage
     // (id · url · operator · at-tip · reachable + reason · earnings when present).
     app.get("/admin/hub-nodes", gate, async (c) => c.json(await hubNodes.list()));
+  }
+
+  // ── ancient-gated mempool viewer — full per-node request-key breakdown ──────
+  if (mempool) {
+    app.get("/admin/mempool", gate, async (c) => c.json(await mempool.list()));
   }
 
   // ── ancient-gated version readout — installed vs available (repo main) ───────
