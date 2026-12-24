@@ -150,6 +150,60 @@ describe("PythiaClient.send", () => {
   });
 });
 
+describe("PythiaClient.broadcast", () => {
+  it("POSTs /stoachain/broadcast with {chainId?,cmds} and returns the typed BroadcastResult", async () => {
+    const cmds = [{ cmd: "{}", hash: "h", sigs: [{ sig: "s" }] }];
+    const broadcastResult = {
+      chainId: 1,
+      requestKeys: ["rk-1"],
+      excludedByGas: [],
+      perSource: [
+        {
+          sourceId: "stoachain-primary",
+          url: "https://primary",
+          pool: "upload",
+          shardSize: 1,
+          accepted: 1,
+        },
+      ],
+    };
+    const { fetchImpl, calls } = stubFetch(jsonResponse(broadcastResult));
+    const client = new PythiaClient({ baseUrl: BASE, fetchImpl: fetchImpl as never });
+
+    const result = await client.broadcast({ chainId: 1, cmds });
+
+    expect(calls[0].url).toBe(`${BASE}/stoachain/broadcast`);
+    expect(calls[0].init?.method).toBe("POST");
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({ chainId: 1, cmds });
+    expect(result).toEqual(broadcastResult);
+  });
+
+  it("omits chainId from the body when not provided", async () => {
+    const { fetchImpl, calls } = stubFetch(
+      jsonResponse({ chainId: 0, requestKeys: [], excludedByGas: [], perSource: [] }),
+    );
+    const client = new PythiaClient({ baseUrl: BASE, fetchImpl: fetchImpl as never });
+
+    await client.broadcast({ cmds: [{ cmd: "{}" }] });
+
+    expect(JSON.parse(String(calls[0].init?.body))).toEqual({ cmds: [{ cmd: "{}" }] });
+  });
+
+  it("maps a 502 pool-exhausted broadcast response to PythiaPoolExhaustedError (Pythia's OWN envelope, always mapped)", async () => {
+    const { fetchImpl } = stubFetch(
+      jsonResponse(
+        { code: "pythia_pool_exhausted", error: "PythiaPoolExhaustedError", failures: [] },
+        502,
+      ),
+    );
+    const client = new PythiaClient({ baseUrl: BASE, fetchImpl: fetchImpl as never });
+
+    await expect(client.broadcast({ cmds: [{ cmd: "{}" }] })).rejects.toBeInstanceOf(
+      PythiaPoolExhaustedError,
+    );
+  });
+});
+
 describe("PythiaClient.poll", () => {
   it("POSTs /stoachain/poll with {chainId?,requestKeys} and returns the typed PollResult", async () => {
     const pollResult = {

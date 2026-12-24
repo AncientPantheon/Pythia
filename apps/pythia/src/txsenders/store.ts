@@ -25,6 +25,10 @@ export interface TxSender {
    * sends and read-fallback), even before the admin curates anything. */
   seed: boolean;
   addedAt: string;
+  /** This sender's declared gas ceiling, for `broadcast()`'s per-target gas-limit
+   * exclusion. Admin-set by hand-editing the file (v1 — no UI control); `add()`
+   * never sets a default, so it's `undefined` until the admin edits it in. */
+  gasLimit?: number;
 }
 
 /** Outcome of a remove() — distinguishes a protected seed node from a miss. */

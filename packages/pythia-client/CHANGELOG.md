@@ -2,6 +2,19 @@
 
 All notable changes to `@ancientpantheon/pythia-client` are documented here.
 
+## 3.2.0 — 2026-12-25
+
+**New: `client.broadcast(...)`.** A sibling to `client.send(...)` for pushing a large
+batch of caller-signed commands across Pythia's whole broadcast-target fleet (the admin
+Upload Pool plus the non-admin Observation Pool) instead of one node at a time. Returns a
+structured `BroadcastResult` — `requestKeys` (one per input command, `null` for any
+command never placed anywhere), `excludedByGas` (commands no reachable target's gas limit
+could fit), and `perSource` (per-target accepted count + failure reason, so one target
+failing never fails the whole call). New exported constant
+`BROADCAST_RECOMMENDED_THRESHOLD = 50` — guidance for when a caller should prefer
+`broadcast()` over `send()`, not an enforced rule. Purely additive: `send()`'s own
+behavior, types, and tests are unchanged.
+
 ## 3.1.0 — 2026-08-08
 
 **New: automatic 401 self-heal for orphaned gated keys.** Adds `PythiaConnector.invalidate()` and

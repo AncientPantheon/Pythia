@@ -76,6 +76,51 @@ export interface SendInput {
   cmds: unknown[];
 }
 
+/** Input to `client.broadcast` — a keyless partitioned broadcast across every
+ * currently-reachable fleet target (Upload Pool + Observation Pool), round-robin.
+ * Unlike `send()`, this does NOT relay verbatim to a single node's `/send`. */
+export interface BroadcastInput {
+  /** Chainweb chain the txs target (0-9, default 0 at the service). */
+  chainId?: number;
+  /** The chainweb `/send` `cmds` array of caller-signed commands, partitioned
+   * round-robin across reachable targets. */
+  cmds: unknown[];
+}
+
+/** One target's placement outcome within a `broadcast()` call. */
+export interface BroadcastPerSource {
+  sourceId: string;
+  url: string;
+  pool: "upload" | "observation";
+  /** How many commands this target's shard was assigned. */
+  shardSize: number;
+  /** How many of the shard's commands this target accepted. */
+  accepted: number;
+  /** Set when this target's shard failed (transport or rejection); absent on
+   * full success. A failing target does not fail the overall `broadcast()`
+   * call — see `perSource` for the mixed per-target outcome. */
+  failure?: string;
+}
+
+/** The typed result returned by `POST /stoachain/broadcast`. */
+export interface BroadcastResult {
+  chainId: number;
+  /** One entry per input command, in order; `null` where every reachable
+   * target either rejected or gas-excluded that command. */
+  requestKeys: (string | null)[];
+  /** Indexes (into `cmds`/`requestKeys`) of commands excluded from every
+   * target's shard because their declared `meta.gasLimit` exceeded every
+   * target's configured limit — never counted as a target failure. */
+  excludedByGas: number[];
+  /** Per-target placement outcome. */
+  perSource: BroadcastPerSource[];
+}
+
+/** Caller guidance (not an enforced server rule) for when a batch is large
+ * enough that `broadcast()`'s partitioned delivery is recommended over a single
+ * `send()` call. */
+export const BROADCAST_RECOMMENDED_THRESHOLD = 50;
+
 /** Input to `client.poll` — tx-status polling by request key. */
 export interface PollInput {
   /** Chainweb chain the txs live on (0-9, default 0 at the service). */

@@ -8,6 +8,10 @@ surface behind a small typed `PythiaClient` over a configurable base URL:
   to a healthy node and returns the node response verbatim (never decoded).
 - **Keyless broadcast** — `client.send(...)` relays caller-SIGNED commands to
   the node's `/send` verbatim. Pythia holds no keys and signs nothing.
+- **Fleet broadcast** — `client.broadcast(...)` partitions a large batch of
+  caller-SIGNED commands gas-aware across Pythia's whole node fleet (admin +
+  non-admin) in parallel, returning per-target placement instead of one
+  node's verbatim response.
 - **Tx status** — `client.poll(...)` returns per-request-key pending-vs-final
   status and confirmation depth; `client.health()` returns the gateway's
   liveness snapshot.
@@ -18,7 +22,7 @@ surface behind a small typed `PythiaClient` over a configurable base URL:
 
 ## Status
 
-`3.1.0` on public npmjs — proprietary release, all rights reserved (see
+`3.2.0` on public npmjs — proprietary release, all rights reserved (see
 [LICENSE](./LICENSE)). Ships the
 `PythiaClient` class wrapping the keyless gateway endpoints (`read`, `send`,
 `poll`, `health`) over a configurable base URL with an injectable `fetchImpl`,
@@ -132,6 +136,10 @@ npm install @ancientpantheon/pythia-client
 
 > **From v3.0.0 this package versions INDEPENDENTLY of the Pythia service.** It bumps only when its own
 > source changes — a service/website release no longer drags it forward. Pin `^3.0.0`.
+
+**v3.2.0** — **`client.broadcast(...)`.** New sibling to `send()` for spreading a large
+batch across Pythia's whole broadcast-target fleet (admin + non-admin pools), gas-aware,
+returning structured `{requestKeys, excludedByGas, perSource}`. `send()` unchanged.
 
 **v3.1.0** — **401 self-heal.** New `PythiaConnector.invalidate()` / `DualLinkConnector.invalidate()` +
 `connector.asKeySource()` (a `RefreshablePythiaKey`). Pass `pythiaKey: connector.asKeySource()` and the

@@ -7,6 +7,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { registerHealthz } from "./routes/healthz.js";
 import { registerRead } from "./routes/read.js";
 import { registerSend } from "./routes/send.js";
+import { registerBroadcast } from "./routes/broadcast.js";
 import { registerPoll } from "./routes/poll.js";
 import { registerConnectors } from "./routes/connectors.js";
 import { registerStats } from "./routes/stats.js";
@@ -44,6 +45,7 @@ import { fetchAvailableVersion, isNewer } from "./admin/versionInfo.js";
 import { collectOrganVersions } from "./admin/organVersions.js";
 import { PYTHIA_VERSION } from "./version.js";
 import { TxSenderStore } from "./txsenders/store.js";
+import { PlacementStore } from "./broadcast/placements.js";
 import { loadConfigFromDisk } from "./config/index.js";
 import { loadHubConfig, HubServiceClient } from "./hub/serviceClient.js";
 import { detectEgressIp, cachedEgressIp } from "./hub/egressIp.js";
@@ -186,6 +188,14 @@ export const codexStore = new CodexStore(sealedVault);
 export const txSenderStore = new TxSenderStore({
   filePath: process.env.TXSENDERS_FILE || "./pythia-txsenders.json",
   seeds: loadConfigFromDisk().sources.map((s) => ({ url: s.url, label: s.id })),
+});
+
+// Broadcast placements: which Upload-Pool / Observation-Pool target(s) accepted
+// each request key from a `/stoachain/broadcast` partitioned send. File-backed
+// (same atomic temp+rename pattern as the stores above); read by the later
+// fleet-mempool-observer / mempool-reconciliation topics, nothing here yet.
+export const placementStore = new PlacementStore({
+  filePath: process.env.BROADCAST_PLACEMENTS_FILE || "./pythia-broadcast-placements.json",
 });
 
 // The verifier registry: the ancient-admin-curated Apollo-ownership verify
@@ -485,6 +495,7 @@ registerHealthz(app, {
 });
 registerRead(app, { pool: nodePool });
 registerSend(app, { store: txSenderStore });
+registerBroadcast(app, { txSenders: txSenderStore, pool: nodePool, placements: placementStore });
 registerPoll(app, { pool: nodePool });
 registerConnectors(app, { store: connectorStore });
 registerStats(app, statsStore);

@@ -185,6 +185,13 @@ export class NodePool {
     return this.advertised;
   }
 
+  /** The full current hub-slot list (not just the one rotating pair
+   * `pickReadPair()` hands out) — for broadcasting to every usable hub slot.
+   * Empty when the feed is off/down. Read-only snapshot. */
+  usableHubSlots(): DialNode[] {
+    return this.hubSlots;
+  }
+
   /** Feed health for the admin bullet: whether a client is configured, whether
    * the last poll succeeded, its error (if any), and the live slot count. */
   feedHealth(): {

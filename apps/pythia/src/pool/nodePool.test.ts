@@ -117,6 +117,26 @@ describe("NodePool.pickReadPair", () => {
   });
 });
 
+describe("NodePool.usableHubSlots", () => {
+  it("returns all current hub slots (not just one read pair) after a successful refresh", async () => {
+    const pool = new NodePool({
+      uploadNodes: () => UPLOAD,
+      client: stubClient(hubFeed(["10.0.0.1", "10.0.0.2", "10.0.0.3"])),
+    });
+    await pool.refreshNow();
+    expect(pool.usableHubSlots().map((s) => s.id)).toEqual([
+      "10.0.0.1",
+      "10.0.0.2",
+      "10.0.0.3",
+    ]);
+  });
+
+  it("is empty with no client configured (before any successful refresh)", () => {
+    const pool = new NodePool({ uploadNodes: () => UPLOAD });
+    expect(pool.usableHubSlots()).toEqual([]);
+  });
+});
+
 describe("NodePool.operatorForSlot", () => {
   it("returns the operator for a hub slot, null for unearning, undefined for a non-hub id", async () => {
     const slots = [

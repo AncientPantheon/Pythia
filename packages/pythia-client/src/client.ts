@@ -5,6 +5,8 @@ import type {
   PythiaClientOptions,
   ReadInput,
   SendInput,
+  BroadcastInput,
+  BroadcastResult,
   PollInput,
   PollResult,
 } from "./types.js";
@@ -13,10 +15,12 @@ import type {
  * The dependency-light Pythia consumer SDK. Wraps the keyless gateway's
  * transport surface over a configurable `baseUrl` with an injectable
  * `fetchImpl`: a generic dirty `read`, a keyless `send` (relay of caller-SIGNED
- * cmds), a tx-status `poll`, and `health`. The client holds no keys and signs
- * nothing — `read` and `send` relay caller-supplied payloads and return the
- * node response verbatim; only Pythia's OWN error envelopes are mapped to typed
- * errors.
+ * cmds), a keyless partitioned `broadcast` (caller-SIGNED cmds split round-robin
+ * across the reachable fleet, distinct from `send()`'s single-node relay), a
+ * tx-status `poll`, and `health`. The client holds no keys and signs nothing —
+ * `read` and `send` relay caller-supplied payloads and return the node response
+ * verbatim; `broadcast` returns Pythia's OWN structured result instead. Only
+ * Pythia's OWN error envelopes are mapped to typed errors.
  */
 export class PythiaClient {
   private readonly transport: Transport;
@@ -82,6 +86,26 @@ export class PythiaClient {
 
     const response = await this.transport.postJson("/stoachain/send", body);
     return this.relayResult(response);
+  }
+
+  /**
+   * `POST /stoachain/broadcast` — a keyless partitioned broadcast. Unlike
+   * `send()`, this does NOT relay verbatim to a single node: Pythia partitions
+   * `cmds` round-robin across every currently-reachable fleet target (Upload
+   * Pool + Observation Pool) and returns its OWN structured
+   * {@link BroadcastResult}, so any non-2xx response is always one of Pythia's
+   * typed errors (never a node-arrived body) and is mapped via `assertOk`.
+   */
+  async broadcast(input: BroadcastInput): Promise<BroadcastResult> {
+    const body: { chainId?: number; cmds: unknown[] } = { cmds: input.cmds };
+    if (input.chainId !== undefined) body.chainId = input.chainId;
+
+    const response = await this.transport.postJson(
+      "/stoachain/broadcast",
+      body,
+    );
+    this.assertOk(response);
+    return response.body as BroadcastResult;
   }
 
   /**

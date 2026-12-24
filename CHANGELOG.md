@@ -9,6 +9,41 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.11] — 2026-12-25
+
+### Added — `POST /stoachain/broadcast`: partitioned, gas-aware fan-out across the whole node fleet
+
+Checkpoint of topic 1 (`broadcast-partition-send`) of the `fleet-broadcast` project
+(`docs/work/fleet-broadcast/design.md`). `/stoachain/send` dials nodes with sequential
+failover and only ever knows about the 2-node admin Upload Pool, so a large batch (Elite
+Dispersal, nightly evict) always lands entirely on whichever one node answers first. The
+new, additive `/stoachain/broadcast` route instead:
+
+- Merges the admin Upload Pool and the non-admin Observation Pool into one unified,
+  gas-tagged target list (`resolveBroadcastTargets`, `broadcast/targets.ts`) — every
+  target defaults to the real chain-wide consensus block-gas limit, **2,000,000**
+  (corrected from an earlier, stale 1.6M assumption; see the design doc's note).
+- Partitions (never replicates) the batch round-robin across every reachable target,
+  gas-aware per command, delivered in parallel (`Promise.allSettled`) rather than
+  sequential failover.
+- Records per-request-key placement (`broadcast/placements.ts`, `PlacementStore`) — the
+  foundation the next two topics (the fleet mempool viewer, and stuck-tx reconciliation)
+  build on.
+- Never returns 502 for partial failure — a mixed per-target outcome is visible in the
+  response's `perSource`, never surfaced as an overall error.
+
+`pythia-client@3.2.0` adds the matching `broadcast()` method + types
+(`BroadcastInput`/`BroadcastResult`/`BroadcastPerSource`,
+`BROADCAST_RECOMMENDED_THRESHOLD`). `send()`/`/stoachain/send` are untouched — confirmed
+byte-identical to the prior release.
+
+Risk note, recorded in the design doc: broadcasting to the non-admin Observation Pool
+widens who gets early sight of a not-yet-confirmed transfer, which is the precondition
+for an unrelated, unfixed chainweb/pact-5 audit finding (F-2, duplicate-tx-in-one-block
+by a colluding block producer). Accepted as a deliberate, recorded owner decision given
+the current non-admin operators are two known, non-technical individuals — not a Pythia
+code gap.
+
 ## [3.3.10] — 2026-12-24
 
 ### Changed — `@ouronet/talos-registry` `^2.26.0` → `^2.27.0`

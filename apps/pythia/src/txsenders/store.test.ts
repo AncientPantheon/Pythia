@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TxSenderStore } from "./store.js";
@@ -70,5 +70,32 @@ describe("TxSenderStore (Upload Pool)", () => {
     s.add({ url: "https://added", label: "mine" });
     const reloaded = new TxSenderStore({ filePath: path(), seeds: [{ url: "https://seed", label: "seed" }] });
     expect(reloaded.list().map((x) => x.url).sort()).toEqual(["https://added", "https://seed"]);
+  });
+
+  it("reads a hand-edited gasLimit from the file back through list(), typed as a number", () => {
+    writeFileSync(
+      path(),
+      JSON.stringify([
+        {
+          id: "s1",
+          url: "https://gas-limited",
+          label: "gas-limited",
+          enabled: true,
+          seed: false,
+          addedAt: new Date().toISOString(),
+          gasLimit: 1800000,
+        },
+      ]),
+    );
+    const s = new TxSenderStore({ filePath: path() });
+    const entry = s.list().find((x) => x.url === "https://gas-limited")!;
+    const gasLimit: number = entry.gasLimit!;
+    expect(gasLimit).toBe(1800000);
+  });
+
+  it("leaves gasLimit undefined on a sender added via add() — admin sets it by hand-editing the file", () => {
+    const s = new TxSenderStore({ filePath: path() });
+    const added = s.add({ url: "https://added-no-gas", label: "mine" });
+    expect(added.gasLimit).toBeUndefined();
   });
 });
