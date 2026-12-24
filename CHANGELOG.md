@@ -9,6 +9,20 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.10] — 2026-12-24
+
+### Changed — `@ouronet/talos-registry` `^2.26.0` → `^2.27.0`
+
+Registry's `2.27.0` release (PureV80, 2026-12-24) deletes/renames entrypoints and adds
+`AQP-STAKE` — but Pythia's only real import from this package is the `surfaceHash` string
+constant (`src/pact/surface.ts`, reported at `/healthz` for cross-consumer surface-identity
+comparison). Confirmed unchanged export shape in the published `2.27.0` tarball
+(`surfaceHash: string`, same name/type). Pythia's reader-name resolution is intentionally
+**not** sourced from this package at all (`src/pact/names.ts`'s boot-time existence check
+verifies every name directly against the deployed module) — so this bump carries zero
+behavioral risk; it only moves `/healthz`'s `pactSurface.talosVersion`/`talosSurfaceHash`
+off the stale pre-V80 snapshot.
+
 ## [3.3.9] — 2026-12-21
 
 ### Fixed — the Daily Pyth Flush wedged forever after a landed-but-timed-out fire

@@ -1,6 +1,6 @@
 {
   "name": "@ancientpantheon/pythia",
-  "version": "3.3.9",
+  "version": "3.3.10",
   "description": "Pythia gateway service — the private Hono runtime that serves the pooled, failover-safe read API. Deployed, never published.",
   "private": true,
   "type": "module",
@@ -25,7 +25,7 @@
     "@noble/hashes": "^1.8.0",
     "@ouronet/dalos-crypto": "^4.5.1",
     "@ouronet/ouronet-core": "^4.6.0",
-    "@ouronet/talos-registry": "^2.26.0",
+    "@ouronet/talos-registry": "^2.27.0",
     "@stoachain/kadena-stoic-legacy": "^4.4.0",
     "@stoachain/stoa-core": "^4.4.0",
     "archiver": "^8.0.0",
