@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PLACEMENT_RETENTION_MS } from "./db.js";
 import { PlacementStore, type PlacementRecord } from "./placements.js";
 import { MempoolObserver } from "./mempoolObserver.js";
 
@@ -115,5 +116,144 @@ describe("MempoolObserver", () => {
 
     expect(totals.upload).toEqual({ pending: 1, mined: 1, pilingUp: 0 });
     expect(totals.observation).toEqual({ pending: 1, mined: 0, pilingUp: 0 });
+  });
+});
+
+describe("MempoolObserver.lookup", () => {
+  it("resolves a cached key directly and answers undefined for one it has never seen", async () => {
+    // The PUBLIC key route resolves through this: if it stopped hitting the
+    // cache index (or started returning undefined for live keys), every valid
+    // `/api/mempool/key/:requestKey` probe would 404 while the key is tracked.
+    const store = placements();
+    place(store, "rk1", { targetId: "node-a", url: "https://a", pool: "upload" });
+    const observer = new MempoolObserver({
+      placements: store,
+      poll: async () => new Map([["rk1", { final: true, blockHeight: 9 }]]),
+      clock: () => Date.now(),
+    });
+
+    await observer.tick();
+
+    expect(observer.lookup("rk1")).toEqual(observer.snapshot().keys.find((k) => k.requestKey === "rk1"));
+    expect(observer.lookup("rk1")?.blockHeight).toBe(9);
+    expect(observer.lookup("rk-never-seen")).toBeUndefined();
+  });
+});
+
+describe("MempoolObserver.load", () => {
+  it("rolls up pool totals plus per-target unmined/piling-up counts, counting mined into neither", async () => {
+    // What `/api/mempool` serves on every anonymous request. `unmined` must be
+    // pending + piling-up (a piling-up key is still sitting in a node's
+    // mempool), and a mined key must add to NO per-target load — otherwise the
+    // published share would grow monotonically with historical traffic.
+    const store = placements();
+    place(store, "rk-a-pending", { targetId: "node-a", url: "https://a", pool: "upload" });
+    place(store, "rk-a-mined", { targetId: "node-a", url: "https://a", pool: "upload" });
+    place(store, "rk-b-stale", { targetId: "node-b", url: "https://b", pool: "observation" });
+    const start = Date.now();
+    let now = start;
+    const observer = new MempoolObserver({
+      placements: store,
+      poll: async () => new Map([["rk-a-mined", { final: true, blockHeight: 3 }]]),
+      clock: () => now,
+      pilingUpAfterMs: 5_000,
+    });
+
+    now = start + 6_000; // rk-b-stale and rk-a-pending are both past the piling-up cut
+    await observer.tick();
+    const { totals, byTarget } = observer.load();
+
+    expect(totals.upload).toEqual({ pending: 0, mined: 1, pilingUp: 1 });
+    expect(totals.observation).toEqual({ pending: 0, mined: 0, pilingUp: 1 });
+    expect(byTarget.get("node-a")).toEqual({ unmined: 1, pilingUp: 1 });
+    expect(byTarget.get("node-b")).toEqual({ unmined: 1, pilingUp: 1 });
+  });
+
+  it("agrees with snapshot().totals while never materialising the key views", async () => {
+    const store = placements();
+    place(store, "rk1", { targetId: "node-a", url: "https://a", pool: "upload" });
+    place(store, "rk2", { targetId: "node-a", url: "https://a", pool: "upload" });
+    place(store, "rk3", { targetId: "node-c", url: "https://c", pool: "observation" });
+    const observer = new MempoolObserver({
+      placements: store,
+      poll: async () => new Map([["rk1", { final: true, blockHeight: 1 }]]),
+      clock: () => Date.now(),
+    });
+
+    await observer.tick();
+    const load = observer.load();
+
+    expect(load.totals).toEqual(observer.snapshot().totals);
+    expect(load.byTarget.get("node-a")).toEqual({ unmined: 1, pilingUp: 0 });
+    expect(load.byTarget.get("node-c")).toEqual({ unmined: 1, pilingUp: 0 });
+    // A pure rollup: nothing in it carries a request key or a 7-field key view.
+    expect(JSON.stringify([...load.byTarget.values()])).not.toContain("rk");
+  });
+});
+
+describe("MempoolObserver cache eviction", () => {
+  it("drops a cached entry older than PLACEMENT_RETENTION_MS on the next tick", async () => {
+    // The cache had NO eviction anywhere, so it outlived its own source data
+    // (the placement store prunes on exactly this window) and grew without
+    // bound — every public request paid for all historical traffic.
+    const store = placements();
+    place(store, "rk-old", { targetId: "node-a", url: "https://a", pool: "upload" });
+    const start = Date.now();
+    let now = start;
+    const observer = new MempoolObserver({
+      placements: store,
+      poll: async () => new Map(),
+      clock: () => now,
+    });
+
+    await observer.tick();
+    expect(observer.lookup("rk-old")).toBeDefined();
+
+    now = start + PLACEMENT_RETENTION_MS + 1;
+    await observer.tick();
+
+    expect(observer.lookup("rk-old")).toBeUndefined();
+    expect(observer.snapshot().keys).toEqual([]);
+    expect(observer.load().totals.upload).toEqual({ pending: 0, mined: 0, pilingUp: 0 });
+  });
+
+  it("keeps an entry still inside the retention window", async () => {
+    const store = placements();
+    place(store, "rk-fresh", { targetId: "node-a", url: "https://a", pool: "upload" });
+    const start = Date.now();
+    let now = start;
+    const observer = new MempoolObserver({
+      placements: store,
+      poll: async () => new Map(),
+      clock: () => now,
+    });
+
+    await observer.tick();
+    now = start + PLACEMENT_RETENTION_MS - 60_000;
+    await observer.tick();
+
+    expect(observer.lookup("rk-fresh")).toBeDefined();
+  });
+
+  it("keeps a MINED entry inside the window, which the admin view exists to show", async () => {
+    // Mined keys are never re-polled, so they are only reachable through the
+    // cache: evicting them early would empty `/admin/mempool`'s resolved rows.
+    const store = placements();
+    place(store, "rk-mined", { targetId: "node-a", url: "https://a", pool: "upload" });
+    place(store, "rk-other", { targetId: "node-a", url: "https://a", pool: "upload" });
+    const start = Date.now();
+    let now = start;
+    const observer = new MempoolObserver({
+      placements: store,
+      poll: async (keys) => (keys.includes("rk-mined") ? new Map([["rk-mined", { final: true, blockHeight: 11 }]]) : new Map()),
+      clock: () => now,
+    });
+
+    await observer.tick();
+    now = start + PLACEMENT_RETENTION_MS - 1;
+    await observer.tick();
+
+    expect(observer.lookup("rk-mined")?.status).toBe("mined");
+    expect(observer.lookup("rk-mined")?.blockHeight).toBe(11);
   });
 });

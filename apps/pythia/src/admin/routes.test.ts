@@ -59,6 +59,30 @@ describe("createAdminGate — duplicate-cookie tolerance", () => {
     expect(res.status).toBe(401);
   });
 
+  it("marks every gated response uncacheable and Cookie-varying, admitted or refused", async () => {
+    // `/admin/mempool` is the sharpest case: its 200 is the FULL topology plus
+    // every tracked request key, and the public mempool view now makes ANONYMOUS
+    // browsers request that URL. Without `Vary: Cookie` a shared cache may key
+    // the gated body on the URL alone and hand one admin's payload to the next
+    // visitor; without `no-store` the admin's own browser keeps it after logout.
+    const valid = await signSession(
+      { sub: "u1", roles: ["ancient"], name: "Ancient" },
+      secret,
+    );
+
+    const admitted = await app.request("/admin/thing", {
+      headers: { cookie: `pythia_admin_session=${valid}` },
+    });
+    expect(admitted.status).toBe(200);
+    expect(admitted.headers.get("Cache-Control")).toBe("no-store");
+    expect(admitted.headers.get("Vary")).toBe("Cookie");
+
+    const refused = await app.request("/admin/thing");
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("Cache-Control")).toBe("no-store");
+    expect(refused.headers.get("Vary")).toBe("Cookie");
+  });
+
   it("403s when a valid session lacks the ancient role", async () => {
     const modern = await signSession(
       { sub: "u2", roles: ["modern"], name: "Modern" },

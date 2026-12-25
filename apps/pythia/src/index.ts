@@ -244,9 +244,18 @@ export const mempoolObserver = new MempoolObserver({
 export const batchStore = new BatchStore({
   filePath: broadcastDbPath,
 });
+// ONE resolution of "what is the broadcast fleet right now", shared by the filler
+// and the PUBLIC mempool view below. Shared rather than written out twice so the
+// two can never drift apart: the public view's capacity denominator and the
+// filler's placement set are the same fleet by construction, not by convention.
+// Lazy by design — it is a thunk called per tick / per request, so it reads
+// whatever `txSenderStore` and `nodePool` hold at call time (hence it may be
+// declared ahead of `nodePool`'s own initialization below).
+const broadcastTargets = () => resolveBroadcastTargets({ txSenders: txSenderStore, pool: nodePool });
+
 export const batchFiller = new BatchFiller({
   batches: batchStore,
-  targets: () => resolveBroadcastTargets({ txSenders: txSenderStore, pool: nodePool }),
+  targets: broadcastTargets,
   mempool: mempoolObserver,
   placements: placementStore,
   submitFn: submitShardToTarget,
@@ -562,10 +571,12 @@ registerPyth(app, pythLedger);
 // double-counts it. See routes/pythReport.ts + pyth/reporters.ts.
 registerPythReport(app, { ledger: pythLedger, resolveConsumer, reporters: pythReporters });
 registerPools(app, { pool: nodePool, txSenders: txSenderStore });
-// Public per-pool mempool totals only — never an individual node URL or
-// request key (see docs/work/fleet-mempool-observer/design.md's `/api/pools`
-// precedent for the same aggregate-only shape).
-registerMempoolPublic(app, { observer: mempoolObserver });
+// Public congestion only: per-pool totals plus RANK-labelled per-node load,
+// never a node id, URL or pool (see docs/work/public-mempool-view/design.md and
+// `/api/pools`' same identity boundary). `targets` is the shared fleet thunk
+// above — the capacity denominator must be the LIVE node count, since the
+// observer's snapshot omits idle nodes entirely.
+registerMempoolPublic(app, { observer: mempoolObserver, targets: broadcastTargets });
 // Connector-linking ownership verification (keyless Apollo-half proof). Reads the
 // half's on-chain pubkey — preferring the operator's own Upload-Pool nodes as the
 // trust anchor, hub read pool as fallback — and verifies the browser's signature.

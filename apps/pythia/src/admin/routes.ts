@@ -122,9 +122,21 @@ export async function readSessionTolerant(
  * on the connector-management API. `401` when unauthenticated, `403` when
  * authenticated but not `ancient`. The verified session is stashed on the context
  * as `adminSession` for downstream handlers.
+ *
+ * Every response it governs — admitted or refused — is marked `no-store` and
+ * `Vary: Cookie`, here rather than per route so a newly gated handler cannot
+ * ship without it. These bodies are private BY DEFINITION (`/admin/mempool`
+ * alone returns the full fleet topology plus every tracked request key), they
+ * are served from the same URLs anonymous visitors also request — the public
+ * mempool view deliberately probes `/admin/mempool` and renders the extra layer
+ * only on a 200 — and the only thing distinguishing the two answers is a cookie.
+ * Without `Vary: Cookie` an intermediary may key the gated body on the URL
+ * alone; without `no-store` the admin's own browser keeps it past logout.
  */
 export function createAdminGate(cfg: OidcConfig): MiddlewareHandler {
   return async (c, next) => {
+    c.header("Cache-Control", "no-store");
+    c.header("Vary", "Cookie");
     const { session, sawCookie } = await readSessionTolerant(c, cfg.sessionSecret);
     if (!session) {
       console.error(

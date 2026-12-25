@@ -34,3 +34,30 @@
   `EACCES unlink node_modules/@ouronet/talos-registry/LICENSE`, root-owned from a prior container
   run, and needed a container to clear. (context: pre-existing, deferred twice now; revisit when:
   touching that docker run, or the next time a local npm command fails on permissions)
+- 2026-12-25 `apps/pythia/src/index.ts` — the composition root, where every dependency is
+  wired — has exactly ONE test that imports it: `apps/pythia/tests/landing-wiring.test.ts`.
+  Route tests all build their own `new Hono()`, so a mis-wire (wrong dep, wrong order, a TDZ
+  error from a non-thunk const) is caught only by a file that exists to check landing-page
+  wiring. Verified by grep during public-mempool-view: 1 importer, 114 test files. Worth a
+  dedicated composition-root smoke test that boots `app` and hits one route per registered
+  surface. (context: surfaced by the T2 agent while extracting a shared `broadcastTargets`
+  thunk; out of scope there; revisit when: adding a new registered route family, or the next
+  time a deploy breaks on something the suite was green for)
+- 2026-12-26 `GET /api/mempool/key/:requestKey` is an ungated, unthrottled confirmation oracle:
+  a request key is published in the chain's own block payloads, so an observer harvests keys from
+  recent blocks rather than enumerating them, and a 200 confirms the one thing the chain does not
+  say — that *this gateway* relayed that transaction, linking an on-chain account to Pythia.
+  Accepted in `public-mempool-view` (looking up your own transaction is the feature's whole
+  point, and the response carries no topology/amount/counterparty), but the exposure scales with
+  how many keys someone is willing to probe. Mitigation is a budget, not a redesign: scope the
+  lookup to keys the caller's own connector key placed, or rate-limit per IP. Pythia has NO rate
+  limiter anywhere today (grep: `rateLimit|throttle` hits only batch gas logic). (context: review
+  finding, accepted with reasoning in design.md "Layer B"; revisit when: adding any per-IP budget,
+  or if mempool-key probing shows up in logs)
+- 2026-12-26 one UNEXPLAINED full-suite failure during `public-mempool-view` verification: `npm test
+  -w @ancientpantheon/pythia` exited non-zero once, then passed 6 consecutive times (1065/1065) with
+  no code change in between. No test name was captured (the invocation only tailed 5 lines, so the
+  vitest summary scrolled past). So there is at least one flaky test somewhere in the 115 files, and
+  this suite is what gates deploys — a flake here either blocks a good deploy or trains us to re-run
+  until green, which is worse. (context: not reproducible in 6 attempts; revisit when: it recurs —
+  capture the FULL log, or run with `--reporter=json --outputFile` to name the test)

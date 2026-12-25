@@ -1,4 +1,4 @@
-ADDENDUM 1 TO: PYTHIA TRANSACTION INTAKE — VERIFICATION SPECIFICATION (v3.3.16)
+ADDENDUM 1 TO: PYTHIA TRANSACTION INTAKE — VERIFICATION SPECIFICATION (v3.3.16; still accurate at v3.3.17)
 Subject: choosing a lane, and sequential/dependent transactions
 Supersedes nothing. Read alongside §4, §5 and §8 of the main spec
 (docs/SPEC-pythia-transaction-intake.md).

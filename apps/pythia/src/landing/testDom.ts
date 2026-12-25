@@ -13,8 +13,11 @@ export interface FakeElement {
   children: FakeElement[];
   attributes: Record<string, string>;
   dataset: Record<string, string>;
+  /** Inline styles are write-only presentation — recorded, never interpreted. */
+  style: Record<string, string>;
   textContent: string;
   appendChild(child: FakeElement): FakeElement;
+  append(...children: FakeElement[]): void;
   setAttribute(name: string, value: string): void;
   querySelectorAll(selector: string): FakeElement[];
 }
@@ -45,10 +48,14 @@ function createElement(tag: string): FakeElement {
     children: [],
     attributes: {},
     dataset: {},
+    style: {},
     textContent: "",
     appendChild(child) {
       this.children.push(child);
       return child;
+    },
+    append(...children) {
+      this.children.push(...children);
     },
     setAttribute(name, value) {
       this.attributes[name] = value;

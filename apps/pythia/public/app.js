@@ -2042,6 +2042,341 @@ async function loadPyth() {
   statsBody.appendChild(onchain);
 }
 
+// ── Mempool sub-view — fleet congestion, anonymised ──────────────────────────
+// The third Activity sub-view answers the one question asked from the outside —
+// "how choked is the fleet right now?" — and answers it WITHOUT topology.
+// /api/mempool's nodeLoad rows carry no id, no URL and no pool, so the bars here
+// are labelled by RANK: `Node 1…N` is a position in a sorted list, not a handle,
+// and deliberately cannot be followed across refreshes. An observer learns the
+// SHAPE of the load distribution and nothing else (design.md "Layer A2").
+// 15s matches the admin viewer's cadence — a key shows mined within a tick or
+// two without polling anywhere near the pulse's rate.
+const MEMPOOL_INTERVAL_MS = 15000;
+let mempoolTimer = null;
+const MEMPOOL_DOT_COLOR = { mined: "green", pending: "amber", "piling-up": "red" };
+// The admin key list is unbounded (it grows with fleet traffic); the panel shows
+// the most recent slice and says how many it left out.
+const MEMPOOL_ADMIN_KEY_LIMIT = 50;
+
+// `utilisation` arrives as a raw 0..1 float. A live-but-tiny load reads "<0.1%"
+// rather than rounding down to a flat 0% that would be indistinguishable from an
+// idle fleet (same convention as the free-lane share).
+function fmtUtilisation(u) {
+  const pct = (Number(u) || 0) * 100;
+  return pct > 0 && pct < 0.1 ? "<0.1%" : `${pct.toFixed(1)}%`;
+}
+
+function mempoolStat(value, label) {
+  const card = el("div", "stat-card");
+  card.append(el("div", "stat-value", value), el("div", "stat-label", label));
+  return card;
+}
+
+function mempoolPoolStat(label, totals) {
+  const t = totals || {};
+  const stat = el("div", "free-lane-stat");
+  stat.append(
+    el("span", "free-lane-val", `${fmtInt(t.pending)} / ${fmtInt(t.mined)} / ${fmtInt(t.pilingUp)}`),
+    el("span", "free-lane-lbl", `${label} · pending / mined / piling up`),
+  );
+  return stat;
+}
+
+// Headline congestion: utilisation against the LIVE fleet capacity (the server
+// derives it from the current target list, not from the snapshot, so an idle
+// node still counts toward the denominator) plus the per-pool split.
+function buildMempoolFleet(snap) {
+  const fleet = (snap && snap.fleet) || {};
+  const wrap = el("div", "pyth-pulse");
+  const head = el("div", "pulse-head");
+  head.append(
+    el("span", "pulse-dot"),
+    el("span", "pulse-title", "Fleet mempool"),
+    el("span", "pulse-sub", `${fmtInt(fleet.nodes)} nodes · capacity ${fmtInt(fleet.capacity)} keys`),
+  );
+  wrap.appendChild(head);
+
+  const cards = el("div", "stat-cards stat-cards--four");
+  cards.append(
+    mempoolStat(fmtUtilisation(fleet.utilisation), "utilisation"),
+    mempoolStat(fmtInt(fleet.pending), "pending"),
+    mempoolStat(fmtInt(fleet.mined), "mined"),
+    mempoolStat(fmtInt(fleet.pilingUp), "piling up"),
+  );
+  wrap.appendChild(cards);
+
+  const track = el("div", "free-lane-bar");
+  const fill = el("div", "free-lane-bar-fill");
+  fill.style.width = `${Math.max(0, Math.min(100, (Number(fleet.utilisation) || 0) * 100))}%`;
+  track.appendChild(fill);
+  wrap.appendChild(track);
+
+  const pools = el("div", "free-lane-stats");
+  pools.append(
+    mempoolPoolStat("Upload pool", snap && snap.upload),
+    mempoolPoolStat("Observation pool", snap && snap.observation),
+  );
+  wrap.appendChild(pools);
+  return wrap;
+}
+
+// Per-node bars, ranked. The rank IS the label — there is nothing else to show,
+// by construction of the payload.
+//
+// WHY these rows are RELATIVE and carry no counts: the earlier payload sent
+// `{pending, mined, pilingUp}` per node, and `mined` only ever grows and is never
+// evicted — so the triple was a stable per-node FINGERPRINT. An observer could
+// follow one row across refreshes (and attribute it to the Upload pool from the
+// sibling pool's `mined` delta), which is exactly the topology the rank label
+// exists to hide. The server now sends `share`: that node's UNMINED load as a
+// fraction of the busiest node's, already normalised and already sorted, so a
+// refresh reveals only the SHAPE of the distribution. Stated honestly: this is
+// proportionate, not absolute. A 2-decimal ratio still shifts as load moves, and
+// a patient observer watching a near-static fleet can still infer something. It
+// raises the cost of correlating a row across refreshes; it does not abolish it.
+function buildMempoolNodes(nodeLoad) {
+  const rows = Array.isArray(nodeLoad) ? nodeLoad : [];
+  const wrap = el("div", "pyth-pulse");
+  const head = el("div", "pulse-head");
+  head.append(
+    el("span", "pulse-title", "Load per node"),
+    el("span", "pulse-sub", "ranked by load · labelled by rank, never by identity"),
+  );
+  wrap.appendChild(head);
+  if (!rows.length) {
+    wrap.appendChild(el("p", "pulse-empty", "No nodes in the broadcast fleet."));
+    return wrap;
+  }
+  // The server normalised against the busiest node, so the share IS the bar width
+  // — no local peak to compute. One rounded percentage drives both the bar and the
+  // text beside it, so they can never disagree. The clamp keeps a server-side
+  // ratio bug cosmetic rather than letting a bar escape its own track.
+  const list = el("div", "mempool-nodes");
+  rows.forEach((r, i) => {
+    const pct = Math.max(0, Math.min(100, Math.round((Number(r.share) || 0) * 100)));
+    const piling = r.pilingUp === true;
+    const row = el("div", "mempool-node");
+    row.appendChild(el("span", "mempool-node-lbl", `Node ${i + 1}`));
+    const track = el("div", "free-lane-bar");
+    const fill = el("div", "free-lane-bar-fill");
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+    row.appendChild(track);
+    // "idle" rather than "0% of peak load": a quiet node is the expected state on a
+    // quiet gateway, and a row of zeroes reads as a broken panel instead of a calm one.
+    const label =
+      pct === 0 && !piling ? "idle" : `${pct}% of peak load${piling ? " · keys piling up" : ""}`;
+    row.appendChild(el("span", "mempool-node-val", label));
+    list.appendChild(row);
+  });
+  wrap.appendChild(list);
+  return wrap;
+}
+
+function renderMempoolView(body, snap) {
+  body.textContent = "";
+  body.dataset.rendered = "1";
+  const fleet = (snap && snap.fleet) || {};
+  body.appendChild(buildMempoolFleet(snap));
+  // A key is only tracked once something has been relayed, so an all-zero fleet
+  // is the EXPECTED state on a quiet gateway. Say so: a bare 0% with nothing
+  // beside it reads as a broken panel rather than as a calm one.
+  if (!fleet.pending && !fleet.mined && !fleet.pilingUp) {
+    body.appendChild(
+      el(
+        "p",
+        "pulse-empty",
+        "No broadcast activity yet — the fleet is idle. Pending, mined and piling-up keys appear here as transactions are relayed.",
+      ),
+    );
+  }
+  body.appendChild(buildMempoolNodes(snap && snap.nodeLoad));
+}
+
+async function loadMempool() {
+  const body = document.getElementById("mempool-body");
+  if (!body) return;
+  let snap = null;
+  try {
+    const res = await fetch("/api/mempool", { headers: { accept: "application/json" } });
+    if (res.ok) snap = await res.json();
+  } catch {
+    /* transient — keep the last good render rather than blanking the panel */
+  }
+  if (!snap) {
+    if (body.dataset.rendered !== "1") {
+      body.textContent = "";
+      body.appendChild(el("p", "empty", "Mempool view unavailable."));
+    }
+    return;
+  }
+  renderMempoolView(body, snap);
+  loadMempoolAdmin(); // layer C — renders only for an ancient session
+}
+
+// Layer C — the full breakdown (real node identity + the key list) behind the
+// ancient admin gate. The session is a signed same-origin cookie, so a plain
+// fetch carries it; the server's 401 IS the check, and there is no client-side
+// notion of "am I admin" that could drift from it. A non-200 therefore renders
+// NOTHING extra and says nothing: anonymous is the normal case, not a failure.
+//
+// ...but it is a GATED route, and the gate writes an audit line for every refusal.
+// Asking it on each 15s tick made a parked anonymous tab emit four of those lines a
+// minute, forever, until a genuine credential probe was indistinguishable from
+// routine public traffic. So the refusal is remembered and the gated route is asked
+// at MOST ONCE PER VIEW; a success is NOT remembered, because an authenticated
+// request writes no audit line and an admin must keep getting live data each tick.
+// `startMempoolRefresh` clears it, so re-entering the sub-view probes once again —
+// otherwise an admin who logs in and comes back would never see layer C without a
+// full page reload.
+let mempoolAdminRefused = false;
+
+async function loadMempoolAdmin() {
+  const host = document.getElementById("mempool-admin");
+  if (!host) return;
+  if (mempoolAdminRefused) return;
+  try {
+    const res = await fetch("/admin/mempool", { headers: { accept: "application/json" } });
+    if (!res.ok) { mempoolAdminRefused = true; host.textContent = ""; return; }
+    renderMempoolAdmin(host, await res.json());
+  } catch {
+    mempoolAdminRefused = true;
+    host.textContent = ""; // the public layers above stand on their own
+  }
+}
+
+function renderMempoolAdmin(host, snapshot) {
+  host.textContent = "";
+  const keys = snapshot && Array.isArray(snapshot.keys) ? snapshot.keys : [];
+  const wrap = el("div", "pyth-pulse");
+  const head = el("div", "pulse-head");
+  head.append(
+    el("span", "pulse-title", "Full breakdown"),
+    el("span", "pulse-sub", "ancient session · real node identity + tracked keys"),
+  );
+  wrap.appendChild(head);
+  if (!keys.length) {
+    wrap.appendChild(el("p", "pulse-empty", "No broadcast activity yet."));
+    host.appendChild(wrap);
+    return;
+  }
+
+  // The same per-node rollup as the public bars above — with the identity the
+  // public layer strips, which is the whole difference between the two layers.
+  const byTarget = new Map();
+  for (const k of keys) {
+    const id = k.targetId || "—";
+    const row = byTarget.get(id) || { url: k.url || "", pool: k.pool || "", pending: 0, mined: 0, pilingUp: 0 };
+    if (k.status === "mined") row.mined += 1;
+    else if (k.status === "piling-up") row.pilingUp += 1;
+    else row.pending += 1;
+    byTarget.set(id, row);
+  }
+  const nodes = el("div", "hub-nodes");
+  for (const [id, row] of byTarget) {
+    const line = el("div", "hubnode");
+    const main = el("span", "hubnode-main");
+    main.append(el("span", "hubnode-ip", id), el("span", "hubnode-url", row.url || row.pool));
+    const meta = el("span", "hubnode-meta");
+    meta.appendChild(
+      el(
+        "span",
+        "hubnode-op",
+        `${fmtInt(row.pending)} pending · ${fmtInt(row.mined)} mined · ${fmtInt(row.pilingUp)} piling up`,
+      ),
+    );
+    line.append(main, meta);
+    nodes.appendChild(line);
+  }
+  wrap.appendChild(nodes);
+
+  const list = el("div", "mempool-keys");
+  for (const k of keys.slice(0, MEMPOOL_ADMIN_KEY_LIMIT)) {
+    const row = el("div", "hubnode");
+    const dot = el("span", "dot");
+    dot.setAttribute("data-color", MEMPOOL_DOT_COLOR[k.status] || "grey");
+    dot.title = k.status;
+    const main = el("span", "hubnode-main");
+    main.append(
+      el("span", "hubnode-ip", k.requestKey),
+      el("span", "hubnode-url", `${k.pool} · ${k.targetId}`),
+    );
+    const meta = el("span", "hubnode-meta");
+    meta.appendChild(el("span", "hubnode-op", k.placedAt ? new Date(k.placedAt).toLocaleString() : "—"));
+    row.append(dot, main, meta);
+    list.appendChild(row);
+  }
+  wrap.appendChild(list);
+  if (keys.length > MEMPOOL_ADMIN_KEY_LIMIT) {
+    wrap.appendChild(
+      el("p", "pulse-empty", `Showing ${fmtInt(MEMPOOL_ADMIN_KEY_LIMIT)} of ${fmtInt(keys.length)} tracked keys.`),
+    );
+  }
+  host.appendChild(wrap);
+}
+
+// Layer B — one key's status. The response carries no targetId, no url and no
+// pool: "is my transaction stuck" needs status and timing, not Pythia's topology.
+async function lookupMempoolKey() {
+  const input = document.getElementById("mempool-key");
+  const out = document.getElementById("mempool-key-result");
+  if (!input || !out) return;
+  const key = input.value.trim();
+  if (!key) {
+    out.textContent = "Paste a request key to look up its status.";
+    return;
+  }
+  out.textContent = "looking up…";
+  try {
+    const res = await fetch(`/api/mempool/key/${encodeURIComponent(key)}`, {
+      headers: { accept: "application/json" },
+    });
+    if (res.status === 404) {
+      out.textContent = "Unknown request key — Pythia is not tracking it.";
+      return;
+    }
+    if (!res.ok) {
+      out.textContent = `Lookup unavailable (HTTP ${res.status}).`;
+      return;
+    }
+    const hit = await res.json();
+    const placed = hit.placedAt ? new Date(hit.placedAt).toLocaleString() : "—";
+    const height = hit.blockHeight === undefined ? "" : ` · block ${fmtInt(hit.blockHeight)}`;
+    out.textContent = `${hit.status} · placed ${placed}${height}`;
+  } catch {
+    out.textContent = "Lookup unavailable.";
+  }
+}
+
+function wireMempoolLookup() {
+  const go = document.getElementById("mempool-key-go");
+  if (go) go.addEventListener("click", lookupMempoolKey);
+  const input = document.getElementById("mempool-key");
+  if (input) {
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        lookupMempoolKey();
+      }
+    });
+  }
+}
+
+function startMempoolRefresh() {
+  stopMempoolRefresh();
+  // Entering the sub-view is one "view": probe the gated layer once more. A session
+  // may have been created since the last visit, and without this the once-per-view
+  // suppression would become once-per-process.
+  mempoolAdminRefused = false;
+  if (typeof setInterval === "function") mempoolTimer = setInterval(loadMempool, MEMPOOL_INTERVAL_MS);
+}
+function stopMempoolRefresh() {
+  if (mempoolTimer) {
+    clearInterval(mempoolTimer);
+    mempoolTimer = null;
+  }
+}
+
 // ── top-level tabs (Chains / Activity / For developers / Connectors) ─────────
 // The tier-1 section nav now lives in the Pantheonic Header (.ph-tier1). Each
 // active section's tier-2 sub-navigation is mirrored into the header's .ph-l3
@@ -2067,10 +2402,14 @@ function showConnectorSubview(key) {
   }
 }
 
-// StoaChain Activity has two tier-2 sub-views: Live Pulse (heartbeat tiles +
-// consumer list) and Statistics (stone/air totals + daily graph). The URL picks
-// one; showActivitySubview toggles which [data-activity-view] wrapper is shown.
-// The pulse feeds both, so it runs whenever the section is on (either sub).
+// StoaChain Activity has three tier-2 sub-views: Live Pulse (heartbeat tiles +
+// consumer list), Statistics (stone/air totals + daily graph) and Mempool (fleet
+// congestion). The URL picks one; showActivitySubview toggles which
+// [data-activity-view] wrapper is shown.
+// Live Pulse and Statistics are the two that read /pyth, so the pulse runs for
+// either of them — and for NEITHER of the others: Mempool reads /api/mempool
+// alone, and firing /pyth + the dual-link roster read for it would be pure waste.
+const ACTIVITY_PYTH_SUBS = new Set(["live-pulse", "statistics"]);
 let currentActivitySub = "live-pulse";
 function showActivitySubview(key) {
   currentActivitySub = key;
@@ -2079,11 +2418,19 @@ function showActivitySubview(key) {
   panel.querySelectorAll("[data-activity-view]").forEach((v) => {
     v.hidden = v.dataset.activityView !== key;
   });
-  // Both subs read from /pyth — (re)load the data and (re)arm the live heartbeat
-  // on entry. startPythPulse() clears any prior timer first, so toggling is safe.
-  loadPyth();
-  startPythPulse();
-  loadConsumerLanes(); // refresh the apollo→lane map for the consumer list (throttled)
+  // Arm only the poll the chosen sub actually needs and stop the other one — no
+  // polling while it's off-screen. Both starters clear their own prior timer
+  // first, so toggling back and forth is safe.
+  stopPythPulse();
+  stopMempoolRefresh();
+  if (ACTIVITY_PYTH_SUBS.has(key)) {
+    loadPyth();
+    startPythPulse();
+    loadConsumerLanes(); // refresh the apollo→lane map for the consumer list (throttled)
+  } else if (key === "mempool") {
+    loadMempool();
+    startMempoolRefresh();
+  }
 }
 
 // Foreign Blockchain Activity — one sub-view (Arweave) for now, a placeholder.
@@ -2132,6 +2479,7 @@ const TIER2 = {
     items: () => [
       { key: "live-pulse", label: "Live Pulse" },
       { key: "statistics", label: "Statistics" },
+      { key: "mempool", label: "Mempool" },
     ],
     select: (key) => showActivitySubview(key),
     active: () => currentActivitySub,
@@ -2201,9 +2549,13 @@ function routeFromHash() {
 }
 
 function showTab(name, wantSub) {
-  // Leaving the Activity section stops the live pulse poll (re-armed on re-entry by
-  // showActivitySubview, which both subs share) — no polling while it's off-screen.
-  if (name !== "activity") stopPythPulse();
+  // Leaving the Activity section stops BOTH of its polls — the live pulse and the
+  // mempool refresh (each re-armed on re-entry by showActivitySubview, which every
+  // sub shares) — no polling while it's off-screen.
+  if (name !== "activity") {
+    stopPythPulse();
+    stopMempoolRefresh();
+  }
   // Tier-1 section nav lives in the header (.ph-tier1); mark the active button.
   document.querySelectorAll(".ph-tier1 [data-tab]").forEach((t) => {
     t.classList.toggle("ph-btn--active", t.dataset.tab === name);
@@ -2274,6 +2626,7 @@ function wireArtToggle() {
 wireTabs();
 wireArtToggle();
 wireConnectors();
+wireMempoolLookup();
 startHealthPill();
 loadMe(); // /api/me → renders the header (+ an Admin link for ancients → /admin)
 loadPyth();

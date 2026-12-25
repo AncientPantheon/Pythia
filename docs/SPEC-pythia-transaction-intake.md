@@ -1,5 +1,5 @@
 PYTHIA TRANSACTION INTAKE — VERIFICATION SPECIFICATION
-Service version: v3.3.16 · Generated 2026-12-25 from the shipped source
+Service version: v3.3.17 · Generated 2026-12-25, reconfirmed 2026-12-26 from the shipped source
 Audience: the OuronetUI agent and the Khronoton Core agent
 
 PURPOSE
@@ -19,6 +19,21 @@ PURPOSE
   v3.3.15  referenceTags element types validated (§5.2). Previously: object/boolean
            caused an opaque 500, a number was silently stored as a number.
   v3.3.16  organ-version adoption on deploy. NO consumer-visible contract change.
+  v3.3.17  public mempool view (`GET /api/mempool`, `GET /api/mempool/key/:requestKey`).
+           NO consumer-visible contract change to ANY route in this spec — §1-§11 are
+           unchanged and reconfirmed against the shipped source at this version. The two
+           new endpoints are read-only observability, ungated, and are NOT part of the
+           intake path; you do not need to call them. If you want them:
+             GET /api/mempool  -> {fleet:{pending,mined,pilingUp,capacity,nodes,utilisation},
+                                   upload:{...}, observation:{...},
+                                   nodeLoad:[{share,pilingUp}]}   // anonymised, no node identity
+             GET /api/mempool/key/<requestKey>
+                               -> 200 {requestKey,status,placedAt,blockHeight?}
+                                  404 {"code":"pythia_validation","error":"unknown request key"}
+           `status` is one of "pending" | "mined" | "piling-up" ("piling-up" = still unmined
+           after 5 minutes). This is a convenience view, NOT a substitute for §9.2: for batch
+           work poll GET /stoachain/batch/<batchId>, and note the mempool observer evicts a
+           key after 5 days (PLACEMENT_RETENTION_MS), so it is not a durable record.
 
   If you integrated before v3.3.14, items 1 and 2 are BREAKING for you.
 
@@ -309,7 +324,7 @@ PURPOSE
   The filler issues ONE HTTP REQUEST PER TRANSACTION, AWAITED SEQUENTIALLY, inside
   each 15-second cycle. This is today's real throughput limit — not storage, not
   mempool space. Batching those requests is known, scoped future work and is NOT in
-  v3.3.16.
+  v3.3.17.
 
   Practical consequences you must design for:
     - A few thousand transactions drain steadily.

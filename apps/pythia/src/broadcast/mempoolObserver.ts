@@ -1,3 +1,4 @@
+import { PLACEMENT_RETENTION_MS } from "./db.js";
 import type { PlacementStore } from "./placements.js";
 
 export type MempoolStatus = "pending" | "mined" | "piling-up";
@@ -21,6 +22,34 @@ export interface MempoolPoolTotals {
 export interface MempoolSnapshot {
   keys: MempoolKeyView[];
   totals: { upload: MempoolPoolTotals; observation: MempoolPoolTotals };
+}
+
+/** Per-node load for ONE node, as the rollup reports it.
+ *
+ * `unmined` is pending + piling-up: a piling-up key is still sitting in that
+ * node's mempool, so it is load. Mined keys are counted into NEITHER field —
+ * they are resolved, and (because the cache deliberately keeps them for the
+ * admin view) a mined-inclusive count would only ever grow. */
+export interface MempoolTargetLoad {
+  unmined: number;
+  pilingUp: number;
+}
+
+/**
+ * The aggregate `/api/mempool` serves, computed in ONE pass over the cache and
+ * allocating only the rollup — never the per-key {@link MempoolKeyView}s. That
+ * is the point of its existence next to {@link MempoolSnapshot}: the public
+ * endpoint is anonymous and unthrottled, so materialising a 7-field view per
+ * cached key on every request made the per-request cost scale with all of the
+ * gateway's historical traffic.
+ *
+ * `pilingUp` stays a COUNT here. The observer reports what it sees; turning it
+ * into a boolean is an anonymisation decision, and that decision belongs to the
+ * route that publishes it, where it is documented.
+ */
+export interface MempoolLoadRollup {
+  totals: { upload: MempoolPoolTotals; observation: MempoolPoolTotals };
+  byTarget: Map<string, MempoolTargetLoad>;
 }
 
 /** Resolve a batch of request keys to their CONFIRMATION outcome (the same
@@ -77,7 +106,12 @@ export class MempoolObserver {
   async tick(): Promise<void> {
     const entries = this.placements.all();
     const keys = Object.keys(entries).filter((rk) => this.cache.get(rk)?.status !== "mined");
-    if (keys.length === 0) return;
+    if (keys.length === 0) {
+      // Still evict: a fleet that has gone quiet is exactly when the cache
+      // would otherwise sit on its whole history forever.
+      this.evict();
+      return;
+    }
 
     let outcomes = new Map<string, { final: boolean; blockHeight?: number }>();
     try {
@@ -102,6 +136,68 @@ export class MempoolObserver {
         blockHeight: outcome?.final ? outcome.blockHeight : undefined,
       });
     }
+    // AFTER the refresh, so a key the store has already pruned cannot be
+    // re-admitted by this very tick and then outlive the window.
+    this.evict();
+  }
+
+  /**
+   * Bound the cache on the SAME window `PlacementStore.prune` uses
+   * ({@link PLACEMENT_RETENTION_MS}): past 2.5 × the chain's max TTL a request
+   * key is necessarily resolved, so an entry older than that is outliving its
+   * own source row. Without this the cache never shrank at all, which is what
+   * made every anonymous `/api/mempool` request cost O(total historical
+   * traffic). Driven by the injected `clock()` so it is deterministic in tests.
+   */
+  private evict(): void {
+    const cutoff = this.clock() - PLACEMENT_RETENTION_MS;
+    for (const [requestKey, v] of this.cache) {
+      if (new Date(v.placedAt).getTime() < cutoff) this.cache.delete(requestKey);
+    }
+  }
+
+  /** ONE cached key, by direct index hit — no array built, no scan. The public
+   * key route runs on this: `snapshot().keys` is an array whose length grows
+   * with fleet traffic, so indexing it per probe (let alone scanning it) put an
+   * O(N) allocation on an ungated endpoint. */
+  lookup(requestKey: string): MempoolKeyView | undefined {
+    const v = this.cache.get(requestKey);
+    if (!v) return undefined;
+    return {
+      requestKey,
+      status: v.status,
+      targetId: v.targetId,
+      url: v.url,
+      pool: v.pool,
+      placedAt: v.placedAt,
+      blockHeight: v.blockHeight,
+    };
+  }
+
+  /** The aggregate behind `/api/mempool` — see {@link MempoolLoadRollup}. */
+  load(): MempoolLoadRollup {
+    const totals = {
+      upload: { pending: 0, mined: 0, pilingUp: 0 },
+      observation: { pending: 0, mined: 0, pilingUp: 0 },
+    };
+    const byTarget = new Map<string, MempoolTargetLoad>();
+    for (const v of this.cache.values()) {
+      const bucket = v.pool === "upload" ? totals.upload : v.pool === "observation" ? totals.observation : undefined;
+      if (bucket) {
+        if (v.status === "mined") bucket.mined += 1;
+        else if (v.status === "piling-up") bucket.pilingUp += 1;
+        else bucket.pending += 1;
+      }
+      let row = byTarget.get(v.targetId);
+      if (!row) {
+        row = { unmined: 0, pilingUp: 0 };
+        byTarget.set(v.targetId, row);
+      }
+      if (v.status === "mined") continue;
+      row.unmined += 1;
+      if (v.status === "piling-up") row.pilingUp += 1;
+    }
+    return { totals, byTarget };
   }
 
   /** The current cached view (never triggers a network call). */

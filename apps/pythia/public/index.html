@@ -113,8 +113,8 @@
       </section>
 
       <!-- ── STOACHAIN ACTIVITY ───────────────────────────────── -->
-      <!-- Two tier-2 sub-views (Live Pulse / Statistics) live in the header's
-           tier-2 (L3) row — see renderTier2 / showActivitySubview. The two
+      <!-- Three tier-2 sub-views (Live Pulse / Statistics / Mempool) live in the
+           header's tier-2 (L3) row — see renderTier2 / showActivitySubview. The
            [data-activity-view] wrappers below are toggled to match the URL. -->
       <section class="panel tabpanel" data-panel="activity" aria-labelledby="stats-h" hidden>
         <div class="panel-head">
@@ -133,6 +133,26 @@
             <p class="empty">Loading ledger…</p>
           </div>
           <p class="stats-note" id="stats-note-line">Pyth ledger · fleet-wide totals + daily · <code>GET /pyth</code></p>
+        </div>
+        <!-- Mempool: how choked the broadcast fleet is right now — congestion,
+             not contents. The public layer carries NO node identity: the bars
+             are labelled by RANK (Node 1…N = a position in a sorted list, not a
+             handle), so an observer learns the SHAPE of the load distribution
+             and nothing about the topology. The #mempool-admin slot below stays
+             empty unless GET /admin/mempool answers 200 — anonymous is the
+             normal case, not a failure. See docs/work/public-mempool-view. -->
+        <div data-activity-view="mempool" hidden>
+          <div id="mempool-body" class="stats" aria-live="polite">
+            <p class="empty">Loading mempool…</p>
+          </div>
+          <div class="mempool-lookup">
+            <label class="mempool-lookup-lbl" for="mempool-key">Request key</label>
+            <input id="mempool-key" class="conn-search" type="search" autocomplete="off" placeholder="paste a request key to look up its status…" />
+            <button id="mempool-key-go" class="btn btn--ghost btn--small" type="button">Look up</button>
+          </div>
+          <div id="mempool-key-result" class="conn-readstatus" aria-live="polite"></div>
+          <div id="mempool-admin"></div>
+          <p class="stats-note" id="mempool-note-line">Fleet congestion · per-node load by rank, no node identity · <code>GET /api/mempool</code></p>
         </div>
       </section>
 

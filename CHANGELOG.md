@@ -9,6 +9,88 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.17] — 2026-12-26
+
+### Added — the StoaChain mempool is now readable from the public page
+
+The mempool observer has existed since `fleet-mempool-observer`, but only behind an admin login
+three levels deep (**Admin → Connectors → StoaChain → Mempool**). `GET /api/mempool` was wired and
+live, and nothing rendered it. So the one question asked from the outside — *"how choked is the
+fleet right now?"* — had no public answer.
+
+**Activity → Mempool**, a third sub-view beside Live Pulse and Statistics:
+
+- **Fleet congestion** — utilisation against the live fleet capacity (`10,000 × target count`),
+  plus the per-pool pending / mined / piling-up split. Capacity comes from the live target list,
+  never from the observer: the observer only holds keys it has *seen*, so an idle node is absent
+  from it, and deriving the denominator there would overstate congestion exactly when the fleet is
+  healthiest.
+- **Per-node load bars**, so you can see whether load is balanced or one node is hot.
+- **Request-key lookup** — paste a key, get its status and placement time.
+- **Full breakdown on admin login** — real node identity and the tracked key list, revealed by
+  attempting `/admin/mempool`. The session is a signed same-origin cookie, so the server's 401
+  *is* the check; there is no client-side notion of "am I admin" that could drift from it.
+
+#### Node rows publish a ratio, not counts — and the first design of this was wrong
+
+The per-node rows carry `{ share, pilingUp }`: share of the busiest node's **unmined** load, and a
+flag. No absolute per-node integer, no id, no URL, no pool.
+
+The first implementation shipped absolute `{pending, mined, pilingUp}` counts and claimed the rank
+labels "cannot be followed across refreshes". The security review falsified that. `mined` only ever
+increases and the observer cache never evicted, so matching triples across refreshes rebuilt a
+per-node time series — and because the same body carries the per-pool totals, a row whose `mined`
+moved in step with `upload.mined` identified an Upload-Pool node, whose seed URLs `/api/pools`
+already publishes. A ratio against a *moving* peak is not an identifier and carries no differential.
+Stated plainly in `docs/work/public-mempool-view/design.md`: this is proportionate, not absolute.
+
+A node that holds anything is floored at `share: 0.01`, because the panel renders `0` as the word
+"idle" — one key against a 300-key peak rounds to 0 at two decimals, and "idle" has to mean "holds
+nothing" and only that. The fleet utilisation already refused the same lie (`<0.1%` rather than a
+flat 0%).
+
+### Fixed — the observer cache grew forever, on two ungated endpoints
+
+`MempoolObserver` never evicted anything, and `snapshot()` materialises a seven-field view per
+cached key. Both public endpoints are anonymous and unthrottled, so each request cost allocations
+that scaled with the gateway's entire history.
+
+- `lookup(requestKey)` — a direct index hit; the key route no longer builds a `Map` per request.
+- `load()` — one pass producing only the rollup, never the key views. `MempoolPublicDeps` is
+  narrowed to these two, so `snapshot()` is structurally unreachable from a public request.
+- Entries are evicted past `PLACEMENT_RETENTION_MS`, the same window `PlacementStore.prune` uses,
+  so the observer never outlives its own source rows.
+
+### Fixed — anonymous visitors flooded the admin gate's 401 audit log
+
+The public page probes `/admin/mempool` to decide whether to reveal the admin layer. That probe ran
+on every 15-second refresh tick, so a parked anonymous tab wrote four `pythia admin: gate 401` lines
+a minute, forever. That line exists to surface real credential probing; routine public traffic must
+not become its dominant source. The probe is now cached per view and re-armed on re-entry, so an
+admin who logs in and comes back still sees the full breakdown.
+
+### Security
+
+- `createAdminGate` now sets `Cache-Control: no-store` and `Vary: Cookie`, so **every** gated route
+  carries them — not just the two that set them by hand. This change makes anonymous browsers
+  request `/admin/mempool` for the first time, and its payload is full topology plus every tracked
+  request key.
+- The per-key lookup's threat model is corrected in the code and the design rather than restated:
+  request keys are published in the chain's own block payloads, so an observer harvests rather than
+  enumerates them, and a 200 confirms the one thing the chain does not say — that *this* gateway
+  relayed that transaction. Accepted (it is the feature's entire point, and the response carries no
+  topology, amount or counterparty) with the mitigation recorded in the backlog: a per-IP budget, or
+  scoping the lookup to keys the caller's own connector key placed.
+
+### Tests
+
+1018 → 1065. Every public-payload assertion greps the **serialized response bytes**, not the parsed
+object, so a derived or smuggled identifier cannot pass a key-set check. The renderer is executed
+against a fake DOM whose `innerHTML` setter throws, with `el()` and `fmtInt()` lifted from the real
+`public/app.js` rather than hand-written — a convenient stub would have stayed green through the
+exact regression the throwing setter exists to catch. 16 mutations were used to prove the new
+assertions bite; one that resisted is documented rather than papered over.
+
 ## [3.3.16] — 2026-12-25
 
 ### Fixed — a deploy could report success while BOTH constructor organs silently stayed behind
