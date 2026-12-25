@@ -46,6 +46,15 @@ if the one it landed on goes down. This is a new, separate API from `send()`/
      }
 ```
 
+**Every call above requires your connector API key** in the `x-pythia-key` header, exactly
+like `/stoachain/send` already does — including the `GET` status poll. These lanes relay
+your signed commands to the node fleet (and, for batch, hold them in durable custody), so
+they sit behind the same connector gate as `send`. A request with no key gets
+`401 {"error":"a valid connector API key is required"}`; one with an unknown or expired key
+gets `401 {"error":"invalid or expired connector key"}` — the same string the client SDK's
+existing 401 self-heal already matches, so a refreshable key source re-mints and retries on
+its own. (`/stoachain/read` remains the one keyless public lane; nothing there changed.)
+
 **Do not build one giant request.** Sending a million signed commands in a single
 `append` call risks the whole transfer failing on one dropped connection. Chunk it —
 a few thousand commands per `append` call is reasonable — and if your own client SDK

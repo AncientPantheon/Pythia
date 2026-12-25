@@ -1,5 +1,5 @@
 import type { Context, Next } from "hono";
-import { OPERATIONAL_PATH, CONSUMER_HEADER } from "../../stats/operational.js";
+import { OPERATIONAL_PATH, RELAY_WRITE_PATH, CONSUMER_HEADER } from "../../stats/operational.js";
 
 /**
  * The read-gate + self-key seam (see `docs/work/read-gate-self-key/design.md`).
@@ -57,7 +57,7 @@ export function firstPartyKeyMiddleware(
 ) {
   return async (c: Context, next: Next): Promise<void> => {
     if (
-      OPERATIONAL_PATH.exec(c.req.path) !== null &&
+      (OPERATIONAL_PATH.exec(c.req.path) !== null || RELAY_WRITE_PATH.test(c.req.path)) &&
       c.req.header(CONSUMER_HEADER) === undefined &&
       isFirstParty(c)
     ) {

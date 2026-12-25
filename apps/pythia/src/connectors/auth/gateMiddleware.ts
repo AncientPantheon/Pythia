@@ -1,5 +1,5 @@
 import type { Context, Next } from "hono";
-import { OPERATIONAL_PATH } from "../../stats/middleware.js";
+import { OPERATIONAL_PATH, RELAY_WRITE_PATH } from "../../stats/operational.js";
 import type { ReadConsumerResolver } from "../../stats/consumerResolver.js";
 import { effectiveKey } from "./effectiveKey.js";
 
@@ -25,12 +25,16 @@ import { effectiveKey } from "./effectiveKey.js";
 export function connectorGateMiddleware(resolveConsumer: ReadConsumerResolver) {
   return async (c: Context, next: Next): Promise<Response | void> => {
     const match = OPERATIONAL_PATH.exec(c.req.path);
-    if (match === null) {
+    // The fleet-broadcast write lanes (`/{chain}/broadcast`, `/{chain}/batch…`) carry the
+    // same relay privilege as `send`, so they gate the same way. They live in their own
+    // regex rather than in OPERATIONAL_PATH — see `stats/operational.ts` for why.
+    const isRelayWrite = match === null && RELAY_WRITE_PATH.test(c.req.path);
+    if (match === null && !isRelayWrite) {
       await next();
       return;
     }
     // The dirty-read lane is a keyless public utility — never gated (only send/poll are).
-    if (match[2] === "read") {
+    if (match !== null && match[2] === "read") {
       await next();
       return;
     }

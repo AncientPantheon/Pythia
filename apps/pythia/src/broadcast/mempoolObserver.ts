@@ -135,7 +135,13 @@ export class MempoolObserver {
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      void this.tick();
+      // See `BatchFiller.start()` for the full reasoning: a bare `void
+      // this.tick()` lets any throw inside a tick become an unhandled
+      // rejection, which under Node's default settings kills the process on a
+      // timer. A failed tick keeps the last good snapshot and retries next tick.
+      void this.tick().catch(() => {
+        /* keep the previous snapshot; the next tick refreshes it */
+      });
     }, this.intervalMs);
     this.timer.unref?.();
   }

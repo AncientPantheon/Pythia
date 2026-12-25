@@ -9,6 +9,71 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.14] — 2026-12-25
+
+### Fixed — the two new durable stores were never pinned to the `/data` volume (deploy blocker)
+
+`BROADCAST_PLACEMENTS_FILE` (added 3.3.11) and `BATCH_FILE` (added 3.3.13) were the only
+path-shaped env vars in the service without a matching `ENV …=/data/…` line in the
+`Dockerfile`, so in the container both fell back to their relative dev defaults under
+`WORKDIR /app`. That directory is created as root with mode `0755` while the long-lived
+process runs as the non-root `pythia` user (uid 1001) — `COPY --chown` sets ownership on
+the files it copies, never on the directory itself — so `/app` is not merely
+non-persistent, it is **not writable at all**. Since `persist()` throws rather than
+swallowing, the practical effect was:
+
+- `POST /stoachain/batch` returned **HTTP 500 on the first call** (`create()` → `persist()`
+  → `EACCES`), making guaranteed batch delivery entirely non-functional in the image.
+- `POST /stoachain/broadcast` returned **HTTP 200 while under-reporting delivery**: the
+  `placements.record()` throw landed inside the `Promise.allSettled` callback, which
+  nothing inspects, aborting the per-shard `forEach` partway. Callers saw mostly-`null`
+  `requestKeys` and a missing `perSource` entry for transactions the node had in fact
+  **accepted** — inviting a resubmit of already-submitted commands.
+
+The whole test suite passed throughout, because vitest runs as a normal user in a
+writable repo. Fixed by pinning both under `/data` and adding an invariant test
+(`apps/pythia/tests/dockerEnvConsistency.test.ts`) that cross-checks every
+`process.env.*_FILE`/`*_DIR` the source reads against the `Dockerfile`'s `ENV` lines, so
+a future store cannot ship unpersisted. Documented both in `DEPLOY.md`'s env table.
+
+### Fixed — `/stoachain/broadcast` and `/stoachain/batch*` were completely un-gated
+
+The connector gate keys off `OPERATIONAL_PATH`, `/^\/([^/]+)\/(read|send|poll)$/`. Neither
+`/{chain}/broadcast` (3.3.11) nor the `/{chain}/batch…` family (3.3.13) matches it, so both
+shipped outside the gate entirely — verified against a running container: `POST
+/stoachain/send` with no key returns **401**, while `POST /stoachain/broadcast` returned
+**200** and `POST /stoachain/batch` returned **201**. Anyone could relay signed commands
+through the whole node fleet without a connector key, and `batch` additionally let an
+anonymous caller write unbounded data to the `/data` volume that also holds the Khronoton
+SQLite db, the sealed vault, and the Pyth ledger.
+
+This was an oversight, not a decision: neither `docs/work/fleet-broadcast/design.md` nor
+`docs/work/guaranteed-batch-delivery/design.md` discusses authorization at all. The word
+"keyless" throughout those designs means *Pythia holds no signing keys* — it was never a
+statement about API-key gating, and the two got conflated during the build.
+
+Both lanes now gate exactly like `send`, via a new `RELAY_WRITE_PATH` kept deliberately
+separate from `OPERATIONAL_PATH` (the latter also drives the stats + Pyth meters, whose
+per-request accounting assumes a single-command response shape). First-party same-origin
+injection was extended to the new lanes too, so Pythia's own surfaces keep working without
+an explicit key. **Consumer-visible change:** OuronetUI/Khronoton must now send
+`x-pythia-key` on broadcast and all batch calls — see `docs/HANDOFF-pythia-batch-delivery.md`.
+
+Known follow-up, deliberately not in this release: these lanes are still **unmetered** —
+`statsMiddleware` and `pythMeterMiddleware` share the `OPERATIONAL_PATH` regex, so
+broadcast/batch traffic earns nothing and is attributed nowhere. Metering multi-command
+lanes correctly needs its own design pass rather than a regex widening.
+
+### Fixed — a throwing background tick could crash-loop the process
+
+`BatchFiller.start()` and `MempoolObserver.start()` both scheduled work as a bare
+`void this.tick()`. Under Node's default `--unhandled-rejections=throw`, any throw inside a
+tick (a persist failing on a full or read-only volume, a malformed snapshot) became an
+unhandled rejection that terminates the process — a crash-loop on a 15-second timer. Both
+now swallow a failed tick and retry on the next one, while `tick()` itself still rejects so
+direct callers keep seeing real errors. The three older loops (`txTracker`,
+`usageReporter`, `selfConnectorLoop`) share the bare-`void` pattern and are untouched here.
+
 ## [3.3.13] — 2026-12-25
 
 ### Added — guaranteed batch delivery (topic 3/3 of `fleet-broadcast` — project complete)

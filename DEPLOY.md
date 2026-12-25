@@ -43,6 +43,8 @@ stack, an ingress), update this section to match it.
 | `PYTHIA_MASTER_KEY` | no† | — | **Base64-encoded 32 bytes** (`openssl rand -base64 32`) — the libsodium secretbox key that seals the credential store + Pythia's Codex at rest. A **deploy-env secret, kept OFF the `/data` volume**. Absent → the store is locked: Pythia serves reads but cannot unseal the hub secret or sign. See [`docs/OPS-master-key.md`](docs/OPS-master-key.md). |
 | `PYTHIA_VAULT_DIR` | no | `/data/vault` (image default) | Directory of `<name>.sealed` entries (hub HMAC secret + Codex), sealed under `PYTHIA_MASTER_KEY`. On the `/data` volume so it survives redeploys. |
 | `PYTHIA_KHRONOTON_DIR` | no | `/data/khronoton` (image default) | The Khronoton cronoton store (`better-sqlite3` db + audit JSONL) — the scheduled-signing schedule + fire history. On the `/data` volume so cronotons survive redeploys. |
+| `BROADCAST_PLACEMENTS_FILE` | no | `/data/broadcast-placements.json` (image default) | Which fleet node took each broadcast `requestKey` — what the fleet mempool observer reads to answer "where does this key live". On the `/data` volume; losing it blinds the observer to every in-flight key. |
+| `BATCH_FILE` | no | `/data/batches.json` (image default) | Durable batch custody: the signed commands Pythia holds until each one is mined. **This is the delivery guarantee** — a caller hands over a batch and walks away, so this MUST be on the `/data` volume. |
 | `KHRONOTON_DISABLED` | no | — | Set to `1` to keep the Khronoton engine from starting (kill switch). Absent → the engine boots dormant and ticks with whatever cronotons are scheduled. |
 
 \* The `/admin` connector-manager SSO gate is **optional**: it is wired only when all

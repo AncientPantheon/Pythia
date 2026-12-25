@@ -136,11 +136,23 @@ export class BatchFiller {
     }
   }
 
-  /** Mirrors `MempoolObserver`'s exact start()/stop() shape. */
+  /**
+   * Mirrors `MempoolObserver`'s exact start()/stop() shape.
+   *
+   * The `.catch()` is load-bearing, not defensive noise: under Node's default
+   * `--unhandled-rejections=throw`, a bare `void this.tick()` turns any throw
+   * inside a tick (a persist failing on a full or read-only volume, a malformed
+   * snapshot) into an unhandled rejection that kills the process — a
+   * crash-loop on a 15s timer. A failed tick must instead be skipped, leaving
+   * every item in its current state for the next tick to retry. `tick()` itself
+   * deliberately still rejects so direct callers can see real errors.
+   */
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      void this.tick();
+      void this.tick().catch(() => {
+        /* skip this tick; state is unchanged and the next tick retries */
+      });
     }, this.intervalMs);
     this.timer.unref?.();
   }

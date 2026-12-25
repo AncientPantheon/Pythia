@@ -46,6 +46,12 @@ function appWith(resolve: ReadConsumerResolver, selfSecret: string | null = null
   app.get("/healthz", (c) => c.json({ status: "ok" }));
   app.post("/stoachain/read", (c) => c.json({ ok: true })); // keyless public lane
   app.post("/stoachain/send", (c) => c.json({ ok: true })); // GATED lane
+  // The fleet-broadcast write lanes — same relay privilege as `send`, so same gate.
+  app.post("/stoachain/broadcast", (c) => c.json({ ok: true }));
+  app.post("/stoachain/batch", (c) => c.json({ ok: true }));
+  app.post("/stoachain/batch/:id/append", (c) => c.json({ ok: true }));
+  app.post("/stoachain/batch/:id/finalize", (c) => c.json({ ok: true }));
+  app.get("/stoachain/batch/:id", (c) => c.json({ ok: true }));
   return app;
 }
 
@@ -138,5 +144,87 @@ describe("connectorGateMiddleware (read keyless, send/poll gated)", () => {
       headers: { "sec-fetch-site": "cross-site" },
     });
     expect(res.status).toBe(401);
+  });
+
+  // `/stoachain/broadcast` and the `/stoachain/batch*` lanes relay caller-signed
+  // transactions to the node fleet exactly like `send` does — broadcast reaches MORE
+  // nodes, and batch additionally takes durable custody of the signed commands on the
+  // `/data` volume. They shipped outside this gate (the `OPERATIONAL_PATH` regex only
+  // covered `read|send|poll`), which let an anonymous caller relay through the fleet for
+  // free and write unbounded data to the volume. They must gate identically to `send`.
+  describe("fleet-broadcast write lanes are gated like send", () => {
+    const WRITE_LANES: Array<{ path: string; method: string }> = [
+      { path: "/stoachain/broadcast", method: "POST" },
+      { path: "/stoachain/batch", method: "POST" },
+      { path: "/stoachain/batch/abc-123/append", method: "POST" },
+      { path: "/stoachain/batch/abc-123/finalize", method: "POST" },
+      { path: "/stoachain/batch/abc-123", method: "GET" },
+    ];
+
+    for (const { path, method } of WRITE_LANES) {
+      it(`REJECTS ${method} ${path} with NO key`, async () => {
+        const app = appWith(resolverFor(new EphemeralKeyStore(), freshConnectorStore()));
+        const res = await app.request(path, { method });
+        expect(res.status).toBe(401);
+        expect(await res.json()).toEqual({ error: "a valid connector API key is required" });
+      });
+
+      it(`returns the self-heal error for ${method} ${path} with an unknown key`, async () => {
+        const app = appWith(resolverFor(new EphemeralKeyStore(), freshConnectorStore()));
+        const res = await app.request(path, { method, headers: { "x-pythia-key": "pk_nope" } });
+        expect(res.status).toBe(401);
+        expect(await res.json()).toEqual({ error: "invalid or expired connector key" });
+      });
+
+      it(`SERVES ${method} ${path} with a recognized connector key`, async () => {
+        const conn = freshConnectorStore();
+        const { apiKey } = conn.add({ name: "OuronetUI", url: "https://example.com", isPublic: false });
+        const app = appWith(resolverFor(new EphemeralKeyStore(), conn));
+        const res = await app.request(path, { method, headers: { "x-pythia-key": apiKey } });
+        expect(res.status).toBe(200);
+      });
+
+      it(`gates ${method} ${path} without needing it to be a known route shape`, async () => {
+        // Guards the regex itself: the lane list above is the contract, so a typo that
+        // narrowed it (e.g. dropping the `/<id>/append` branch) fails here, not silently
+        // in production.
+        const app = appWith(resolverFor(new EphemeralKeyStore(), freshConnectorStore()));
+        const res = await app.request(path, { method });
+        expect(res.status).not.toBe(200);
+      });
+
+      it(`INJECTS the self key for a same-origin keyless ${method} ${path}`, async () => {
+        // Pythia's own first-party surfaces must keep working without an explicit key,
+        // exactly as they do for `send` — otherwise gating these lanes would 401 her
+        // own site/automaton.
+        const app = appWith(
+          resolverFor(new EphemeralKeyStore(), freshConnectorStore(), "SELF-SECRET"),
+          "SELF-SECRET",
+        );
+        const res = await app.request(path, { method, headers: { "sec-fetch-site": "same-origin" } });
+        expect(res.status).toBe(200);
+      });
+    }
+
+    // Over-gating is its own outage: if this regex caught the public site or the
+    // keyless `/api/*` surfaces, Pythia's own pages would start 401-ing for anonymous
+    // visitors. These paths must stay untouched.
+    const MUST_NOT_GATE = [
+      "/healthz",
+      "/api/mempool",
+      "/api/pools",
+      "/stoachain/read",
+      "/stoachain/batchfoo",
+      "/connectors",
+    ];
+    for (const path of MUST_NOT_GATE) {
+      it(`leaves ${path} un-gated`, async () => {
+        const app = new Hono();
+        app.use("*", connectorGateMiddleware(resolverFor(new EphemeralKeyStore(), freshConnectorStore())));
+        app.all(path, (c) => c.json({ ok: true }));
+        const res = await app.request(path, { method: "POST" });
+        expect(res.status).toBe(200);
+      });
+    }
   });
 });

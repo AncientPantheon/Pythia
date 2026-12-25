@@ -109,6 +109,20 @@ ENV TXSENDERS_FILE=/data/txsenders.json
 # /data volume so it survives redeploys.
 ENV VERIFIERS_FILE=/data/verifiers.json
 
+# Broadcast placements (requestKey -> which fleet node took it) — MUST be on the
+# /data volume: this is what the fleet mempool observer reads to answer "where
+# does this key live", so losing it on redeploy blinds the observer to every
+# in-flight key. `/app` is NOT a viable fallback (root-owned, non-root process
+# => EACCES, and PlacementStore.persist() throws rather than swallowing).
+ENV BROADCAST_PLACEMENTS_FILE=/data/broadcast-placements.json
+
+# Durable batch custody (the signed commands Pythia holds until each one is
+# mined) — MUST be on the /data volume. This IS the guarantee: a caller hands
+# Pythia a batch and walks away, so losing it on redeploy breaks the contract
+# outright, and an unwritable path breaks the batch API entirely (500 on
+# create). See docs/work/guaranteed-batch-delivery/design.md.
+ENV BATCH_FILE=/data/batches.json
+
 # The on-box deploy spool (blue-green Deploy API) — on the /data volume so the
 # host's root systemd path-unit (watching this dir for *.request.json) sees
 # requests the container drops, independent of which container is live.

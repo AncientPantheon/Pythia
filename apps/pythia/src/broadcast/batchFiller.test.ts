@@ -233,4 +233,57 @@ describe("BatchFiller", () => {
 
     expect(submitOneTarget.mock.calls[0][0]).toMatchObject({ id: "node-a" });
   });
+
+  // A tick runs on a 15s interval for the whole life of the process. Under
+  // Node's default `--unhandled-rejections=throw`, a bare `void this.tick()`
+  // turns ANY throw inside a tick (a failed persist on a full disk, a bad
+  // snapshot) into an unhandled rejection that KILLS the process — i.e. a
+  // crash-loop on a timer. `start()` must therefore swallow tick failures and
+  // let the next tick retry, while `tick()` itself still rejects so direct
+  // callers (these tests, future callers) can see real errors.
+  describe("start() error containment", () => {
+    function throwingFiller(): BatchFiller {
+      return new BatchFiller({
+        batches: makeBatches([], []),
+        targets: () => {
+          throw new Error("boom");
+        },
+        mempool: { snapshot: () => emptySnapshot() },
+        placements: makePlacements(),
+        submitFn: vi.fn(),
+        clock: () => NOW_MS,
+        intervalMs: 1000,
+      });
+    }
+
+    it("still rejects when tick() is called directly, so real errors stay visible", async () => {
+      await expect(throwingFiller().tick()).rejects.toThrow("boom");
+    });
+
+    it("does not raise an unhandled rejection when a scheduled tick throws", async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandled.push(reason);
+      };
+      process.on("unhandledRejection", onUnhandled);
+      const filler = throwingFiller();
+
+      try {
+        vi.useFakeTimers();
+        filler.start();
+        // Fire several scheduled ticks, each of which throws internally.
+        await vi.advanceTimersByTimeAsync(3000);
+        filler.stop();
+        vi.useRealTimers();
+        // Unhandled-rejection detection lands a macrotask later, so yield on a
+        // REAL timer (fake ones are already restored) before asserting.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      } finally {
+        vi.useRealTimers();
+        process.off("unhandledRejection", onUnhandled);
+      }
+
+      expect(unhandled).toEqual([]);
+    });
+  });
 });
