@@ -77,3 +77,7 @@ apps/pythia/public/codex-island.js
 apps/pythia/public/codex-island.css
 apps/pythia/public/khronoton-island.js
 apps/pythia/public/khronoton-island.css
+
+# Staged by the deploy bump (relocated into the deploy state dir after the build settles);
+# never source, and never a committed artifact. See docs/work/organ-version-adoption/design.md
+.organ-verdicts.json

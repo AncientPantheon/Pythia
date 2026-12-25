@@ -9,6 +9,56 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.16] — 2026-12-25
+
+### Fixed — a deploy could report success while BOTH constructor organs silently stayed behind
+
+`v3.3.15` deployed cleanly and neither Codex nor Khronoton moved. Three defects compounded, and
+the third is why it cost a diagnosis round-trip instead of being readable off the deploy log:
+
+1. **One npm command for both organs.** npm treats a multi-package install as all-or-nothing, so
+   Codex's peer conflict aborted the whole command and took Khronoton down with it. Khronoton
+   installed cleanly on its own the entire time — five of its releases were lost to another
+   package's problem, including 0.35.0's bounded-concurrent leg delivery.
+2. **All-or-nothing `@latest`.** When `@latest` would not resolve, the bump adopted *nothing*
+   rather than the newest release that does.
+3. **Silence.** `success`, the panel still advertising an update, and nothing saying which organ
+   was held back or why.
+
+Each organ is now attempted **independently** on a three-rung ladder — `@latest`, then `@latest`
+plus the blocking peer read out of npm's `ERESOLVE` output, then a walk back to the newest
+resolvable release, floored at the installed version so an organ can only move forward. One shared
+resolver (`scripts/organ-bump.mjs`) replaces the organ list that previously lived twice, in bash
+and in TypeScript, with no test tying the copies together.
+
+**Both organs now reach latest: Codex `1.8.1 → 1.14.0`, Khronoton `0.31.0 → 0.36.0`** — verified
+end-to-end, not asserted. The two peer `@ouronet/ouronet-core` incompatibly (`>=5.4.2` vs `^4.6.0`),
+which looks unsatisfiable until you stop assuming one version for the whole tree: rung 2 lets npm
+nest 5.5.0 under `apps/pythia` for Codex while the root keeps 4.6.0 for Khronoton, so **both
+resolve a version they declare support for**. `npm ci` reproduces that tree, the build is clean and
+the suite is green on it. This is also exactly why `--force`/`--legacy-peer-deps` is refused: it
+would produce a tree a package declares it does NOT support, into a service holding custody of third
+parties' signed transactions.
+
+### Added — the panel answers "why didn't this update?"
+
+The deployer publishes per-organ verdicts to the root-owned deploy state dir (container reads, never
+writes — the same mechanism as the deploy log), and the Update & Deploy panel renders the blocking
+requirement in npm's own words instead of pointing an arrow at a version it will never adopt. The
+verdicts are published only **after** the build settles, so an adoption reverted by the
+build-failure path is never recorded as an adoption. A held-back verdict records the version it
+actually refused, so a stale reason is never attributed to a release no deploy evaluated.
+
+### Notes
+
+- The deploy log ends with a per-organ verdict table, and held-back organs are repeated in the
+  closing summary. **A successful deploy can legitimately leave an organ behind** — see
+  `DEPLOY.md`, "Organ adoption on deploy".
+- Retired: the deployer no longer installs organs itself and contains no organ names;
+  `apps/pythia/tests/organConsistency.test.ts` fails if a second copy of the list reappears, or if
+  the verdict writer and reader drift apart.
+- Review: 3 lenses, 18 findings, all fixed — `docs/work/organ-version-adoption/review.md`.
+
 ## [3.3.15] — 2026-12-25
 
 ### Changed — broadcast custody moves from JSON files to SQLite (measured 677× less disk writing)

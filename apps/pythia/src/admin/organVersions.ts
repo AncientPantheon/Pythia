@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HEALTH_TIMEOUT_MS } from "../health/resolver.js";
 import type { FetchImpl } from "../dial/index.js";
+import { stateDir } from "../deploy/spool.js";
 import { isNewer } from "./versionInfo.js";
 
 /**
@@ -29,6 +30,26 @@ export const ORGAN_PACKAGES: readonly OrganPackage[] = [
   { key: "khronoton", pkg: "@ancientpantheon/khronoton-core", label: "Khronoton" },
 ] as const;
 
+/**
+ * Why an organ the panel advertises an update for did NOT take it — the deploy's own
+ * verdict, in the operator's words. `null` is the normal case (it adopted, or no deploy
+ * has run on this box yet).
+ */
+export interface OrganHeldBack {
+  /**
+   * The version that was refused — what the row would otherwise just point an arrow at.
+   * Always the version the row ADVERTISES (`available`), never an older one the reason
+   * was really about; `null` only when the registry is unreachable. See `heldBackFor`.
+   */
+  target: string | null;
+  /**
+   * The blocking requirement as the resolver reported it — npm's own words, already
+   * flattened to one line, stripped of control/bidi characters and length-capped by
+   * `cleanReason`. Still untrusted third-party text: NEVER HTML.
+   */
+  reason: string;
+}
+
 export interface OrganVersion {
   key: string;
   label: string;
@@ -36,11 +57,128 @@ export interface OrganVersion {
   installed: string;
   available: string | null;
   updateAvailable: boolean;
+  heldBack: OrganHeldBack | null;
 }
 
 export interface OrganVersionOpts {
   fetchImpl?: FetchImpl;
   timeoutMs?: number;
+  /** Env the deploy spool is located from. Injected in tests; `process.env` at runtime. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/** The file name the host deployer writes its per-organ verdicts under, in `state/`. */
+export const ORGAN_VERDICTS_FILE = "organ-verdicts.json";
+
+/** One organ's verdict as `scripts/organ-bump.mjs` emits it (`ORGAN-VERDICT {json}`). */
+interface PersistedVerdict {
+  pkg: string;
+  to: string | null;
+  /** The version the ladder actually refused. Absent in files written before it existed. */
+  target?: string | null;
+  outcome: string;
+  note: string;
+}
+
+/**
+ * The verdicts of the LAST deploy, or `[]` — read best-effort from the root-owned,
+ * world-readable `state/organ-verdicts.json` the host deployer writes (the same
+ * mechanism as `<id>.log` / `<id>.status`: root writes, this container only reads).
+ *
+ * Every failure mode degrades to `[]` rather than throwing, because all of them are
+ * NORMAL: no spool at all on a dev box, no file at all until the first deploy of a
+ * freshly provisioned box, and a partially written file whenever the panel is loaded
+ * during step 1 of a deploy. The version readout must survive all three — it is the one
+ * panel an operator opens when they are already unsure what is running.
+ */
+export function readOrganVerdicts(env: NodeJS.ProcessEnv = process.env): PersistedVerdict[] {
+  const dir = stateDir(env);
+  if (dir === null) return [];
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(dir, ORGAN_VERDICTS_FILE), "utf8"));
+    const verdicts = (parsed as { verdicts?: unknown } | null)?.verdicts;
+    if (!Array.isArray(verdicts)) return [];
+    return verdicts.filter(
+      (v): v is PersistedVerdict =>
+        typeof (v as PersistedVerdict | null)?.pkg === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The longest operator-facing reason the panel will carry. `reason` is raw npm stderr
+ * that is re-serialized into EVERY `/admin/version-info` response for as long as the
+ * organ stays held back, so one pathological error line would otherwise tax every panel
+ * load; the cut is marked so the operator knows the text was shortened, not lost.
+ */
+const MAX_REASON_CHARS = 300;
+
+/** Control characters and bidi overrides/isolates/marks — see `cleanReason`. */
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * One line of plain, bounded text out of third-party npm output.
+ *
+ * Three distinct hazards, all of which reach the operator's DOM through
+ * `held.textContent` (which stops markup, and nothing else):
+ *  - npm's ERESOLVE output is a BLOCK; dropped into a one-line badge its newlines
+ *    collapse to nothing and the words run together. Whitespace runs flatten to one
+ *    space FIRST, so a newline becomes a word separator instead of disappearing.
+ *  - U+202E and friends re-order every character that follows them — including the rest
+ *    of the panel's own sentence, which the reason is interpolated into. A reason may
+ *    describe the hold-back; it may never re-render the row around it. Terminal escapes
+ *    (C0/C1) go the same way.
+ *  - Length is unbounded at the source. Capped with a visible ellipsis.
+ */
+function cleanReason(raw: string): string {
+  const flat = raw.replace(/\s+/g, " ").replace(UNSAFE_TEXT, "").trim();
+  return flat.length > MAX_REASON_CHARS
+    ? `${flat.slice(0, MAX_REASON_CHARS - 1).trimEnd()}…`
+    : flat;
+}
+
+/**
+ * The held-back explanation for ONE organ, or `null`.
+ *
+ * Matched by package name, so a verdict for an organ the panel no longer carries is
+ * simply never found (a positional match would hang a dropped organ's reason on its
+ * neighbour). A verdict that reached the installed version describes an adoption, not a
+ * hold-back — reporting it would tell the operator a version is unreachable while they
+ * are looking at the row running it.
+ *
+ * The reason is only ever presented for the release the row is ACTUALLY advertising. The
+ * verdict records `target` — the version the ladder refused — and the panel compares it to
+ * the live `available`. When they differ, the reason belongs to a different release and is
+ * dropped: Codex was held back at 1.14.0 for `peer ouronet-core >=5.4.2`, and 1.15.0 may
+ * well be the release that relaxes it, so "v1.15.0 not adopted on purpose — blocked by
+ * peer ..." would be a flat falsehood about a version no deploy has ever attempted. The
+ * row then falls back to its plain arrow, which is true: an update is available and
+ * nothing has refused it. A missing `target` (a file from a deploy before this field) is
+ * the same situation — the reason cannot be tied to any release — and degrades the same way.
+ *
+ * `available === null` (registry unreachable) is the one case where a recorded target is
+ * reported as-is: the row names no version to contradict, so the last deploy's local
+ * record is the only, and best, answer the panel has.
+ */
+function heldBackFor(
+  verdicts: readonly PersistedVerdict[],
+  pkg: string,
+  installed: string,
+  available: string | null,
+): OrganHeldBack | null {
+  const verdict = verdicts.find((v) => v.pkg === pkg);
+  if (!verdict || verdict.outcome !== "held-back") return null;
+  if (typeof verdict.to === "string" && verdict.to === installed) return null;
+  const recorded = typeof verdict.target === "string" ? cleanReason(verdict.target) : "";
+  const target = recorded !== "" ? recorded : null;
+  if (available !== null && target !== available) return null;
+  const note = typeof verdict.note === "string" ? cleanReason(verdict.note) : "";
+  return {
+    target,
+    reason: note !== "" ? note : "the published release does not resolve against this build",
+  };
 }
 
 /** Walk up from `startDir` looking for `<dir>/node_modules/<pkg>/package.json`. */
@@ -115,15 +253,22 @@ export async function fetchLatestOrganVersion(
  * Installed→available for every organ, with `updateAvailable` set only when the
  * registry is strictly newer. Runs the per-organ registry probes concurrently;
  * each degrades to `available: null` independently.
+ *
+ * `heldBack` carries the last deploy's verdict for organs whose advertised update was
+ * deliberately not adopted, read once per call (not per organ) and best-effort — on
+ * 2026-12-25 the panel advertised `Codex v1.13.0 → v1.14.0` with no hint that 1.14.0 is
+ * unreachable until Khronoton accepts `ouronet-core` 5.x, and the operator had to ask.
  */
 export async function collectOrganVersions(opts: OrganVersionOpts = {}): Promise<OrganVersion[]> {
+  const verdicts = readOrganVerdicts(opts.env);
   return Promise.all(
     ORGAN_PACKAGES.map(async ({ key, pkg, label }) => {
       const installed = readInstalledOrganVersion(pkg);
       const available = await fetchLatestOrganVersion(pkg, opts);
       const updateAvailable =
         available !== null && installed !== "unknown" ? isNewer(available, installed) : false;
-      return { key, label, pkg, installed, available, updateAvailable };
+      const heldBack = heldBackFor(verdicts, pkg, installed, available);
+      return { key, label, pkg, installed, available, updateAvailable, heldBack };
     }),
   );
 }

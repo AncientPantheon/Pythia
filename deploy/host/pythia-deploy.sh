@@ -92,34 +92,109 @@ start_heartbeat
 
 # 1) Refresh source to exactly origin/main (reset --hard: the box's checkout is a
 #    build input, never a place local edits live).
-phase "1/5 · Refresh source (origin/main) + bump constructors to @latest"
+phase "1/5 · Refresh source (origin/main) + adopt the newest resolvable organs"
 cd "$REPO"
 git fetch origin main 2>&1 | tee -a "$LOG"
 # reset --hard also discards the PREVIOUS deploy's pin bumps, so the tree stays clean
-# and @latest re-bumps from a known base (same model as the Mnemosyne deployer).
+# and the organ bump re-resolves from a known base (same model as the Mnemosyne deployer).
 git reset --hard origin/main 2>&1 | tee -a "$LOG"
 
-# Adopt the newest published organs. The image builds with `npm ci`, which installs the
+# Adopt the newest resolvable organs. The image builds with `npm ci`, which installs the
 # lockfile EXACTLY — so without this step a deploy can never pick up a newly published
 # constructor, no matter what the admin panel advertises as available. Bumping the pins
 # here (package.json + package-lock) before the build is what makes "Deploy" actually
 # adopt Codex/Khronoton releases. See automaton/05 §1c.
 #
-# npm runs in a THROWAWAY CONTAINER, not on the host: this box is deliberately minimal
-# (Docker only — no Node/npm installed), so calling npm directly aborts the deploy with
-# "npm: command not found". The same node image the build uses is already local/cached.
+# WHICH organs, and HOW, live in `scripts/organ-bump.mjs` — NOT here. Before that file the
+# list lived twice (this script + `devUpdate.ts`) and a single combined
+# `npm install <organ-a>@latest <organ-b>@latest` did the work. npm treats a combined
+# install as all-or-nothing, so on 2026-12-25 one organ's peer conflict silently took the
+# other down with it and v3.3.15 shipped with BOTH organs on their old pins. The resolver
+# attempts each organ independently and walks back to the newest release that actually
+# resolves. See `docs/work/organ-version-adoption/design.md`.
 #
-# BEST-EFFORT: a registry hiccup must not fail an otherwise-good deploy. On failure we log
-# and continue, building the constructor pins committed on main.
-log "→ bumping constructors to @latest (npm in a throwaway node container)"
+# node runs in a THROWAWAY CONTAINER, not on the host: this box is deliberately minimal
+# (Docker only — no Node/npm installed), so calling node/npm directly aborts the deploy
+# with "command not found". The same node image the build uses is already local/cached.
+# This is also why the resolver is plain `.mjs`: it runs BEFORE the image build, so no
+# `dist/` exists and no `tsc` can run at this point.
+#
+# BEST-EFFORT: a registry hiccup — or a constructor's unsatisfiable peer graph — must
+# never fail an otherwise-good Pythia deploy. On failure we log and continue, building the
+# constructor pins committed on main.
+log "→ adopting the newest resolvable organs (node in a throwaway container)"
 BUMPED=0
-if docker run --rm -v "$REPO":/w -w /w node:22-alpine \
-     npm install @ancientpantheon/codex@latest @ancientpantheon/khronoton-core@latest \
-     -w @ancientpantheon/pythia --no-audit --no-fund 2>&1 | tee -a "$LOG"; then
-  BUMPED=1
-  log "✓ constructor pins bumped to @latest"
+HELD_BACK=""
+BUMP_RC=0
+# tee writes the resolver's stream (its `ORGAN-HELDBACK <tab-separated>` lines and its human
+# verdict table) to the operator's log, plus a scratch copy read back below for the closing
+# summary. `|| BUMP_RC=...` keeps `set -e`/the ERR trap off a non-zero resolver exit, which
+# is a verdict, not a crash. `PIPESTATUS[0]` (not `$?`) so a `tee` failure is never mistaken
+# for a resolver verdict.
+#
+# --verdict-out writes INTO THE REPO MOUNT, not into $STATE_DIR, and the file is relocated
+# to the state dir only after the build settles (see step 2). Two deliberate reasons:
+#   · This container runs `npm install`, i.e. arbitrary third-party lifecycle scripts, AS
+#     ROOT. $STATE_DIR also holds <id>.log and <id>.status — the operator's live SSE feed.
+#     Mounting it here would let a postinstall script rewrite the deploy's own progress
+#     report. The repo mount is already exposed to those scripts; the state dir is not, and
+#     that asymmetry is worth keeping.
+#   · The verdicts describe pins the build may yet REVERT. Writing them before the build
+#     would record an adoption that was rolled back minutes later.
+BUMP_OUT="$(mktemp)"
+VERDICT_STAGE="$REPO/.organ-verdicts.json"
+rm -f "$VERDICT_STAGE"   # never let a previous deploy's staged file be read as this one's
+docker run --rm -v "$REPO":/w -w /w node:22-alpine \
+     node scripts/organ-bump.mjs --verdict-out /w/.organ-verdicts.json 2>&1 \
+     | tee -a "$LOG" "$BUMP_OUT" || BUMP_RC="${PIPESTATUS[0]}"
+
+# Held-back organs for the closing summary, read off the resolver's FLAT line:
+#   ORGAN-HELDBACK <tab> <pkg> <tab> <installed> <tab> <reason>
+# Deliberately NOT parsed out of the `ORGAN-VERDICT {json}` line. That used to be how both
+# this summary and the panel's file were built, and it was wrong twice over: it depended on
+# `note` being the object's LAST key, and it recovered structure from a stream that also
+# carries npm's own stdout/stderr verbatim — so any line a package's postinstall printed
+# beginning `ORGAN-VERDICT ` was concatenated into the file the panel trusts, first match
+# winning. The resolver now writes its own JSON; bash only moves the file.
+# `grep ... || true` because "no organ held back" is the good case and grep exits 1 on no
+# match, which `set -e` would otherwise treat as fatal.
+while IFS=$'\t' read -r _tag organ_pkg organ_from organ_reason; do
+  [ -n "$organ_pkg" ] || continue
+  # `unknown` is the resolver's own placeholder for an unreadable floor — print that in
+  # words rather than the nonsense "vunknown".
+  if [ "$organ_from" = "unknown" ]; then organ_at="installed version unknown"; else organ_at="v$organ_from"; fi
+  HELD_BACK="${HELD_BACK}${HELD_BACK:+$'\n'}  ⚠ ${organ_pkg} ($organ_at) — ${organ_reason}"
+done < <(grep "^ORGAN-HELDBACK"$'\t' "$BUMP_OUT" || true)
+rm -f "$BUMP_OUT"
+
+# Did the tree ACTUALLY change? Ask git, do not infer it from the exit code.
+#
+# The resolver bumps organs one at a time, each `npm install` persisting its pin
+# immediately, but the exit code is only decided after the whole loop. If the container
+# dies partway through (OOM-kill during a memory-hungry install → 137, timeout → 143), the
+# tree carries organ A's new pins while the exit code is neither 0 nor 3. Trusting the exit
+# code there would log "continuing with the pins committed on main" — false — and leave
+# step 2's revert UNARMED for an adopted organ that may well be what breaks the build.
+# `git diff --quiet` observes the tree instead of taking the resolver's word for it.
+if git -C "$REPO" diff --quiet -- package-lock.json apps/pythia/package.json; then
+  BUMPED=0
 else
-  log "⚠ constructor bump failed — continuing with the pins committed on main"
+  BUMPED=1
+fi
+
+# Three outcomes, three honest messages. Exit 3 ("nothing adopted") is NOT a failure: every
+# organ was already current or deliberately held back. The old `if docker run; then
+# BUMPED=1; else warn; fi` folded that case into "failed" and printed a bump-failed warning
+# when in truth there was simply nothing to bump.
+case "$BUMP_RC" in
+  0) log "✓ organ pins bumped — see the verdicts above" ;;
+  3) log "= no organ pin changed (already current, or held back) — not a deploy failure" ;;
+  *) log "⚠ organ bump exited $BUMP_RC — see above; proceeding with whatever pins are on disk" ;;
+esac
+if [ "$BUMP_RC" != 0 ] && [ "$BUMPED" = 1 ]; then
+  # Worth saying out loud: the run did not finish cleanly, yet pins DID move. This is the
+  # case the old exit-code-only logic got wrong.
+  log "  ⚠ note: the bump did not complete cleanly but the tree DID change — the revert path is armed"
 fi
 
 # 2) Build the new image. Prefer BuildKit + --progress=plain (line-by-line, no
@@ -135,7 +210,7 @@ build_image() {
 }
 
 phase "2/5 · Build image"
-# The @latest bump in step 1 is BEST-EFFORT — but until now only a *registry* failure
+# The organ bump in step 1 is BEST-EFFORT — but until now only a *registry* failure
 # was handled, not an *incompatible release*. On 2026-09-27 codex@0.11.0 widened its
 # `SeedType` with "stoic" while khronoton-core's mirrored `StoaChainSeedType` still had
 # the old three, so `tsc` failed inside the image build and EVERY deploy died at this
@@ -147,17 +222,48 @@ phase "2/5 · Build image"
 # ERR trap for the probe, which is exactly what we want here.)
 if ! build_image; then
   if [ "$BUMPED" = 1 ]; then
-    log "⚠ build FAILED with constructors at @latest — an incompatible constructor release."
+    log "⚠ build FAILED with the newly adopted organ pins — an incompatible constructor release."
     log "  Restoring the pins committed on main and rebuilding ONCE."
     git -C "$REPO" reset --hard origin/main 2>&1 | tee -a "$LOG"
     if ! build_image; then
-      fail "build failed with BOTH @latest and the committed constructor pins"
+      fail "build failed with BOTH the newly adopted organ pins and the committed ones"
     fi
-    log "✓ built with the COMMITTED constructor pins — @latest is broken, see the tsc errors above."
-    log "  Pythia deployed fine; the constructor needs a fix before its @latest is usable."
+    log "✓ built with the COMMITTED organ pins — the adopted release is broken, see the tsc errors above."
+    log "  Pythia deployed fine; that constructor needs a fix before its release is usable."
+    # The adoption was rolled back, so the staged verdicts describe a tree that is no longer
+    # on disk. Discarding them is the honest move: publishing "adopted 1.14.0" for pins the
+    # build just threw away would have the panel assert a version the running image does not
+    # contain. The previous deploy's file survives instead, and the reason is in this log.
+    REVERTED_ADOPTION=1
   else
     fail "docker build failed (constructors were already at the committed pins)"
   fi
+fi
+
+# Publish the verdicts the panel reads — AFTER the build settled, so a reverted adoption is
+# never recorded as an adoption (see the revert branch above). Root-owned state dir: root
+# writes, the uid-1001 container only reads, same mechanism as <id>.log and <id>.status.
+# One file, overwritten per deploy — latest wins, no history, no growth.
+if [ "${REVERTED_ADOPTION:-0}" = 1 ]; then
+  log "⚠ organ verdicts NOT published — the adopted pins were reverted; keeping the previous file"
+  rm -f "$VERDICT_STAGE"
+elif [ -s "$VERDICT_STAGE" ]; then
+  # temp+rename INSIDE the state dir: atomic on the same filesystem, so a reader never sees
+  # half a file, and the rename REPLACES any symlink at the destination rather than writing
+  # through it. mktemp makes 0600, so chmod before the rename — the container reads this and
+  # the host's umask must not decide that. No `.json` on the template: a suffix after the
+  # X's is a GNU extension, and the final name comes from the rename anyway.
+  VERDICT_TMP="$(mktemp "$STATE_DIR/organ-verdicts.XXXXXX")"
+  cat "$VERDICT_STAGE" >"$VERDICT_TMP"
+  chmod 0644 "$VERDICT_TMP"
+  mv -f "$VERDICT_TMP" "$STATE_DIR/organ-verdicts.json"
+  rm -f "$VERDICT_STAGE"
+  log "→ organ verdicts published for the admin panel (state/organ-verdicts.json)"
+else
+  # No file at all means the resolver could not run. Leave the previous answer in place: a
+  # panel that silently stops explaining a held-back organ because one deploy hiccuped is
+  # worse than one showing the last known answer.
+  log "⚠ no organ verdicts produced — keeping the previous state/organ-verdicts.json, if any"
 fi
 
 # 3) Pick the target color (the one NOT currently serving).
@@ -254,4 +360,16 @@ log "✓ cleanup done (root fs free after: $(df -Ph / | awk 'NR==2{print $4}'))"
 
 stop_heartbeat
 log "✓ deploy complete in $(elapsed)"
+# A held-back organ is still a SUCCESSFUL deploy (Pythia's releases are never hostage to a
+# constructor) — but never a silent one. The 2026-12-25 incident cost a full diagnostic
+# round-trip precisely because the deploy said "success" and said nothing about the organs
+# it left behind, with the verdicts buried thousands of build lines up. Repeat them here,
+# where the operator is already looking.
+if [ -n "$HELD_BACK" ]; then
+  log ""
+  log "⚠ organ(s) held back — the deploy SUCCEEDED, but these did not advance:"
+  log "$HELD_BACK"
+  log "  This is deliberate: adopting them needs the named requirement satisfied upstream."
+  log "  Full per-organ verdicts are in step 1/5 above."
+fi
 echo success >"$STATUS"

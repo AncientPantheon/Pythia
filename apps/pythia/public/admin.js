@@ -1224,7 +1224,22 @@ function verBadge(text, kind) {
   return s;
 }
 
-function verRow(label, sub, installed, available, updateAvailable) {
+// `heldBack` is `{ target, reason } | null` straight off the organ row: the LAST deploy's
+// verdict for an organ whose advertised update it deliberately refused. It is absent on
+// every box that has not deployed yet (and on every dev box), so the three states below
+// must keep rendering exactly as they did without it.
+//
+// The server (`heldBackFor` in src/admin/organVersions.ts) guarantees two things about it,
+// and this renderer relies on both instead of re-deriving them:
+//  - `target` is the version THIS row advertises. A verdict recorded against an older
+//    release than npm's current latest arrives as `null`, not as a reason — so a bare
+//    arrow on an organ that WAS held back last deploy is correct, not a missing
+//    explanation: the newer release has never been attempted, and saying it was refused
+//    would be a false statement about a version no deploy has evaluated. Do not "restore"
+//    the reason here.
+//  - `reason` is already one line, free of control characters and bidi overrides, and
+//    capped — it arrived as raw npm stderr. Render it, do not re-process it.
+function verRow(label, sub, installed, available, updateAvailable, heldBack) {
   const row = document.createElement("li");
   row.className = "deploy-row";
 
@@ -1249,6 +1264,20 @@ function verRow(label, sub, installed, available, updateAvailable) {
     bad.className = "deploy-uptodate deploy-uptodate--unreachable";
     bad.textContent = available ? `installed version unreadable (npm: v${available})` : "installed version unreadable";
     badges.appendChild(bad);
+  } else if (available && updateAvailable && heldBack) {
+    // The reason this exists: `Codex v1.13.0 → v1.14.0` rendered forever, with nothing
+    // saying 1.14.0 is unreachable BY DESIGN (it peers ouronet-core >=5.4.2; Khronoton
+    // caps it below 5.0.0, so no deploy can take it until Khronoton ships 5.x support).
+    // A bare arrow reads as "the next deploy will fix this" and cost a full diagnostic
+    // round-trip on 2026-12-25. So the arrow is REPLACED, not decorated.
+    //
+    // textContent only, never innerHTML: `reason` is npm's own output, verbatim.
+    // (`|| available` is belt-and-braces: the server only sends a `target` that equals
+    // `available`, or sends no verdict at all.)
+    const held = document.createElement("span");
+    held.className = "deploy-uptodate deploy-uptodate--unreachable";
+    held.textContent = `v${heldBack.target || available} not adopted on purpose — ${heldBack.reason}`;
+    badges.appendChild(held);
   } else if (available && updateAvailable) {
     const arrow = document.createElement("span");
     arrow.className = "ver-arrow";
@@ -1291,7 +1320,7 @@ function renderVersionNetwork(container, info) {
     ]),
   );
   const organRows = (info.organs || []).map((o) =>
-    verRow(o.label, o.pkg, o.installed, o.available, o.updateAvailable),
+    verRow(o.label, o.pkg, o.installed, o.available, o.updateAvailable, o.heldBack),
   );
   if (organRows.length) container.appendChild(verGroup("Constructors", organRows));
 }

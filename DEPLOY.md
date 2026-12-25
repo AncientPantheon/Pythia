@@ -49,6 +49,59 @@ Node-service images:
 If a hub deploy manifest later constrains the target (a specific host, a compose
 stack, an ingress), update this section to match it.
 
+## Organ adoption on deploy — a successful deploy can leave an organ behind
+
+The deploy bumps the automaton organs (Codex, Khronoton) **before** the image
+build, because the image installs with `npm ci` — it reproduces the lockfile
+exactly, so a deploy that does not move the pins first can never pick up a newly
+published constructor, whatever the admin panel advertises. Which organs get
+bumped, and how, lives in **`scripts/organ-bump.mjs`** — one resolver shared by
+the host deployer (`deploy/host/pythia-deploy.sh`, step 1/5) and the dev updater,
+so the two cannot drift.
+
+Each organ is attempted **independently**, on a three-rung ladder, stopping at
+the first success:
+
+1. `@latest`.
+2. `@latest` plus the blocking peer, read out of npm's `ERESOLVE` output.
+3. Walk back through published releases, newest first, **floored at the version
+   already installed** — the ladder moves an organ forward or leaves it alone,
+   never backward.
+
+**An organ whose every rung fails is held back, and the deploy still succeeds.**
+That is deliberate: Pythia's own releases are not hostage to a constructor's
+dependency graph. Note that two organs disagreeing about a shared dependency is
+usually NOT enough to cause a hold-back — rung 2 plus npm's nesting generally
+satisfies both at different depths, each with a version it declares support for
+(that is how Codex 1.14.0 and Khronoton 0.36.0 coexist today despite peering
+incompatible `@ouronet/ouronet-core` ranges). A genuine hold-back means no rung
+found any resolvable release, and adopting it needs an upstream fix rather than
+a redeploy. The practical consequence for an operator: **"deploy complete" does
+not mean "every organ advanced."**
+
+Where to look for what actually happened:
+
+- The resolver prints a per-organ **`organ bump verdicts`** table at the end of
+  step 1/5 — one line per organ with `adopted` / `already-current` /
+  `held-back`, the version moved from and to, and for a held-back organ the
+  blocking requirement in npm's own words.
+- The closing deploy summary repeats the held-back organs, so they are readable
+  without scrolling back through the build output. Nothing extra is printed when
+  every organ advanced.
+- The Update & Deploy panel reads those same verdicts, so an advertised update
+  that is deliberately unreachable says so instead of sitting at
+  "update available" forever.
+
+**`--force` and `--legacy-peer-deps` are refused on purpose.** They would install
+an organ against a dependency version the organ itself declares unsupported.
+`tsc` catches type-level breakage, not runtime breakage, and the blue-green gate
+only probes `/healthz` — so a broken organ could reach production looking
+healthy. For a service that takes custody of third parties' signed transactions
+(see [Custody boundary](#custody-boundary--read-this-before-you-snapshot-data)),
+knowingly shipping an unsupported combination is worse than being one release
+behind. Being a release behind is visible in the verdict table; a silently
+broken organ is not.
+
 ## Runtime contract
 
 | Env var | Required | Default | Meaning |
