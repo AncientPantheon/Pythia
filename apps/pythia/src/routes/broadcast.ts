@@ -42,7 +42,7 @@ function declaredGas(cmd: unknown): number {
 }
 
 /**
- * Register `POST /stoachain/broadcast` — a keyless, PARTITIONED broadcast relay
+ * Register `POST /stoachain/broadcast` — a gated, PARTITIONED broadcast relay
  * over the unified Upload Pool + Observation Pool target list
  * ({@link resolveBroadcastTargets}). Unlike `/stoachain/send` (one Upload-Pool
  * node tried "one after the other"), `broadcast()` splits the caller-SIGNED
@@ -52,8 +52,11 @@ function declaredGas(cmd: unknown): number {
  * (`Promise.allSettled`, no sequential failover between targets). One target's
  * failure never fails the call; it is only visible in `perSource`. Every
  * accepted request key is recorded into `deps.placements` for later
- * fleet-mempool-observer / mempool-reconciliation use. Keyless — Pythia signs
- * nothing and adds nothing to a cmd's own payload.
+ * fleet-mempool-observer / mempool-reconciliation use.
+ *
+ * Keyless in the SIGNING sense only — Pythia holds no signing keys and adds nothing to a
+ * cmd's own payload. It is NOT unauthenticated: this route is gated by `RELAY_WRITE_PATH`
+ * and requires `x-pythia-key` (CHANGELOG 3.3.14).
  */
 export function registerBroadcast(app: Hono, deps: BroadcastDeps): void {
   app.post(

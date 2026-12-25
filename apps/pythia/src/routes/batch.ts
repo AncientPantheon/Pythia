@@ -18,11 +18,18 @@ const sizeGuard = bodyLimit({
 });
 
 /**
- * Register the keyless chunked batch-ingestion surface — `/stoachain/batch`
- * and its `:id` sub-routes — over a durable {@link BatchStore}. No auth gate,
- * same as `/stoachain/send` and `/stoachain/broadcast`: Pythia signs nothing
- * here either, it only takes custody of already-signed `cmds`. See
- * `docs/work/guaranteed-batch-delivery/design.md` step 2.
+ * Register the chunked batch-ingestion surface — `/stoachain/batch` and its
+ * `:id` sub-routes — over a durable {@link BatchStore}.
+ *
+ * "Keyless" here means Pythia holds NO SIGNING KEYS: it signs nothing and only takes
+ * custody of already-signed `cmds`. It does NOT mean unauthenticated. These routes sit
+ * behind the connector gate (`RELAY_WRITE_PATH` in `stats/operational.ts`) and require
+ * `x-pythia-key`, exactly like `/stoachain/send` and `/stoachain/broadcast`.
+ *
+ * That conflation is not hypothetical — this comment previously read "No auth gate", and
+ * carrying the word "keyless" from the design docs (where it means "no signing keys") into
+ * the authorization question is precisely how these lanes shipped ungated in v3.3.9-13.
+ * See `docs/work/guaranteed-batch-delivery/design.md` step 2 and CHANGELOG 3.3.14.
  */
 export function registerBatch(app: Hono, deps: BatchRouteDeps): void {
   app.post("/stoachain/batch", sizeGuard, async (c) => {
