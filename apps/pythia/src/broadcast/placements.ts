@@ -1,5 +1,4 @@
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { getBroadcastDb, closeBroadcastDb, PLACEMENT_RETENTION_MS, type BroadcastDb } from "./db.js";
 
 /**
  * A single broadcast target that accepted a request key — enough to identify
@@ -17,55 +16,89 @@ export interface PlacementEntry {
   placedAt: string;
 }
 
+/** One `placements` row as SQLite hands it back. */
+interface PlacementRow {
+  request_key: string;
+  targets: string;
+  placed_at: string;
+}
+
 /**
- * File-backed record of which broadcast target(s) accepted each request key.
- * Atomic temp+rename, modelled on `TxSenderStore`'s `persist()`
- * (`apps/pythia/src/txsenders/store.ts`). On-disk shape is a JSON object
- * keyed by request key (not an array like `TxSenderStore`) since lookups are
- * always by requestKey — this keeps `record()`/`get()` O(1) and avoids a
- * linear scan per read.
+ * SQLite-backed record of which broadcast target(s) accepted each request key.
+ *
+ * Shares one handle (and therefore one transaction scope) with `BatchStore` when both are
+ * constructed on the same `filePath` — see `./db.ts`. Nothing is cached in memory: every
+ * method reads or writes the `placements` table directly, so a million recorded keys cost
+ * an indexed lookup rather than a full-file `JSON.parse` at boot.
  */
 export class PlacementStore {
-  private entries: Record<string, PlacementEntry> = {};
   private readonly filePath: string;
 
   constructor(opts: { filePath: string }) {
     this.filePath = opts.filePath;
-    this.load();
+    // Open eagerly so the schema exists before the first read, and so a store built
+    // on an existing file is immediately usable.
+    getBroadcastDb(this.filePath);
   }
 
-  private load(): void {
-    try {
-      const parsed = JSON.parse(readFileSync(this.filePath, "utf8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        this.entries = parsed as Record<string, PlacementEntry>;
-      }
-    } catch {
-      // Absent/invalid → empty.
-    }
-  }
-
-  private persist(): void {
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.entries, null, 2));
-    renameSync(tmp, this.filePath);
+  /**
+   * This store's handle. Re-fetched per call: it is a cache hit, and it makes *this*
+   * file the one `withBroadcastTransaction` wraps even when another path was opened
+   * more recently. Matching `BatchStore` is load-bearing, not cosmetic — a handle
+   * frozen at construction would be dead after either store's `close()` evicted it,
+   * while the other store silently reopened, breaking the one-connection-per-path
+   * invariant that place-and-record atomicity rests on.
+   */
+  private get db(): BroadcastDb {
+    return getBroadcastDb(this.filePath);
   }
 
   /** Record the target(s) that accepted a request key, stamped with now(). */
   record(requestKey: string, placements: PlacementRecord[]): void {
-    this.entries[requestKey] = { placements, placedAt: new Date().toISOString() };
-    this.persist();
+    // REPLACE because a retried delivery attempt may record the same key again;
+    // the latest placement wins, exactly as the previous keyed-object store did.
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO placements (request_key, targets, placed_at, placed_at_ms) VALUES (?, ?, ?, ?)",
+      )
+      .run(requestKey, JSON.stringify(placements), new Date().toISOString(), Date.now());
   }
 
   /** The recorded placement(s) for a request key, or undefined if never recorded. */
   get(requestKey: string): PlacementEntry | undefined {
-    return this.entries[requestKey];
+    const row = this.db
+      .prepare("SELECT request_key, targets, placed_at FROM placements WHERE request_key = ?")
+      .get(requestKey) as PlacementRow | undefined;
+    return row ? toEntry(row) : undefined;
   }
 
-  /** Every recorded request key and its placement(s) — a shallow copy so a
-   * caller can't mutate internal state. */
+  /** Every recorded request key and its placement(s). */
   all(): Record<string, PlacementEntry> {
-    return { ...this.entries };
+    const rows = this.db.prepare("SELECT request_key, targets, placed_at FROM placements").all() as PlacementRow[];
+    const entries: Record<string, PlacementEntry> = {};
+    for (const row of rows) entries[row.request_key] = toEntry(row);
+    return entries;
   }
+
+  /**
+   * Drop placements older than {@link PLACEMENT_RETENTION_MS}, returning how many rows
+   * went. Pruned on *placement* age, not mined time: past 2.5 × the chain's max TTL a
+   * request key is necessarily resolved (mined, expired, or dead), so no mined-time
+   * column — and no `MempoolObserver` change — is needed to know the row is safe to drop.
+   */
+  prune(nowMs: number): number {
+    return this.db
+      .prepare("DELETE FROM placements WHERE placed_at_ms < ?")
+      .run(nowMs - PLACEMENT_RETENTION_MS).changes;
+  }
+
+  /** Close the shared handle, so the next open reads from disk. */
+  close(): void {
+    closeBroadcastDb(this.filePath);
+  }
+}
+
+/** Rebuild the `{placements, placedAt}` shape callers see from one stored row. */
+function toEntry(row: PlacementRow): PlacementEntry {
+  return { placements: JSON.parse(row.targets) as PlacementRecord[], placedAt: row.placed_at };
 }

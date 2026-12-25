@@ -63,6 +63,11 @@ pythia-pyth-epoch.json
 # volume-backed in prod. Matches at repo root AND apps/pythia/.
 pythia-khronoton/
 
+# shared broadcast SQLite store (broadcast.db + its -wal/-shm sidecars) — the
+# batch custody + placement rows. Same posture as pythia-khronoton/: pure runtime
+# state, volume-backed in prod. Matches at repo root AND apps/pythia/.
+pythia-broadcast/
+
 # local dev OIDC env — holds a localhost-only OIDC client; NEVER commit (repo is
 # public). Loaded by scripts/localhost-dev.mjs (the `npm run dev` start path).
 *.local.env

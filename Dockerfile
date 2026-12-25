@@ -1,13 +1,31 @@
-# Pythia gateway — the read-only, failover-safe StoaChain read API + its static
+# Pythia gateway — the failover-safe StoaChain read + relay API + its static
 # landing page, packaged as a Node-22 OCI image. Mirrors the sibling Node-service
 # container posture (StoaExplorer docker/production/Dockerfile.backend: multi-stage
 # npm ci -> npm run build -> npm prune --production, slim non-root runtime) and the
 # keyless/non-root discipline from AncientHoldings pool/Dockerfile.
 #
-# Custody boundary: this image holds NO keys and reaches NO broadcast/signing
-# surface — Pythia is a read gateway. The two upstream node URLs live in the
-# checked-in config (config/pythia.config.json), copied into the runtime layer.
-# The only runtime knob is PORT (see DEPLOY.md); it defaults to 8080.
+# Custody boundary — state it precisely, because an operator decides from it how
+# to treat the /data volume. What holds absolutely: Pythia holds NO signing keys
+# and NEVER signs. That is enforced, not asserted — an invariant scanner walks the
+# whole service source for the signing/submit surface and the key-generation entry
+# points (apps/pythia/tests/keyless-invariant.test.ts), and PYTHIA_MASTER_KEY, the
+# only thing that unseals the operator codex, is a deploy-env secret that enters
+# neither the image nor the volume.
+#
+# What Pythia DOES do, and what the sentence above must not be read to deny: it
+# RELAYS caller-signed transactions (POST /stoachain/send, /stoachain/broadcast),
+# and it takes TEMPORARY CUSTODY of third parties' signed commands — a batch handed
+# to /stoachain/batch sits in PYTHIA_BROADCAST_DIR, in plaintext at rest, until each
+# command is mined or its retention window lapses (that custody IS the delivery
+# guarantee; see the ENV note below). So /data is NOT a regenerable cache: a
+# snapshot, backup or debug copy of it carries other people's still-mineable signed
+# transactions plus the sealed vault, and deserves the same handling as the live
+# service. Not a vulnerability — a sensitivity fact to plan backups around.
+#
+# The two upstream node URLs live in the checked-in config
+# (config/pythia.config.json), copied into the runtime layer. Every other runtime
+# knob is one of the store paths declared below (PORT defaults to 8080); the
+# secrets — master key, OIDC, API keys — are supplied at deploy. See DEPLOY.md.
 
 # ── Build stage ──────────────────────────────────────────────────────────────
 # Full node:22-alpine with the workspace so `npm ci` at the monorepo root hoists
@@ -109,19 +127,17 @@ ENV TXSENDERS_FILE=/data/txsenders.json
 # /data volume so it survives redeploys.
 ENV VERIFIERS_FILE=/data/verifiers.json
 
-# Broadcast placements (requestKey -> which fleet node took it) — MUST be on the
-# /data volume: this is what the fleet mempool observer reads to answer "where
-# does this key live", so losing it on redeploy blinds the observer to every
-# in-flight key. `/app` is NOT a viable fallback (root-owned, non-root process
-# => EACCES, and PlacementStore.persist() throws rather than swallowing).
-ENV BROADCAST_PLACEMENTS_FILE=/data/broadcast-placements.json
-
-# Durable batch custody (the signed commands Pythia holds until each one is
-# mined) — MUST be on the /data volume. This IS the guarantee: a caller hands
-# Pythia a batch and walks away, so losing it on redeploy breaks the contract
-# outright, and an unwritable path breaks the batch API entirely (500 on
-# create). See docs/work/guaranteed-batch-delivery/design.md.
-ENV BATCH_FILE=/data/batches.json
+# The shared broadcast store (one better-sqlite3 `broadcast.db`) — holds BOTH the
+# broadcast placements (requestKey -> which fleet node took it, what the fleet
+# mempool observer reads to answer "where does this key live") AND the durable
+# batch custody (third parties' signed commands, plaintext at rest, held until
+# each one is mined or its retention window lapses — see the custody note at the
+# top). MUST be on the /data volume: the batch custody IS the delivery guarantee
+# — a caller hands Pythia a batch and walks away — and losing the placements
+# blinds the observer to every in-flight key. `/app` is NOT a viable fallback (root-owned,
+# non-root process => EACCES, which breaks the batch API outright).
+# See docs/work/batch-storage-engine/design.md.
+ENV PYTHIA_BROADCAST_DIR=/data/broadcast
 
 # The on-box deploy spool (blue-green Deploy API) — on the /data volume so the
 # host's root systemd path-unit (watching this dir for *.request.json) sees

@@ -82,6 +82,18 @@ export function registerBatch(app: Hono, deps: BatchRouteDeps): void {
             "referenceTags must be the same length as cmds",
           );
         }
+        // Every entry must be a string. `null`/`undefined` are holes, treated as
+        // "this cmd has no tag", so a caller can tag only some of the chunk. Anything
+        // else reaches better-sqlite3's binder: an object throws RangeError (a plain
+        // object is read as a named-parameter bag), a boolean throws TypeError, and a
+        // number binds silently against the declared `referenceTag?: string`.
+        for (const tag of parsed.referenceTags) {
+          if (tag !== undefined && tag !== null && typeof tag !== "string") {
+            throw new PythiaValidationError(
+              "referenceTags entries must be strings",
+            );
+          }
+        }
         referenceTags = parsed.referenceTags;
       }
     } catch (err) {
@@ -93,7 +105,11 @@ export function registerBatch(app: Hono, deps: BatchRouteDeps): void {
 
     const items = cmds.map((cmd, i) => ({
       cmd,
-      referenceTag: referenceTags ? (referenceTags[i] as string | undefined) : undefined,
+      // Validated above: each entry is a string or a hole. `?? undefined` collapses
+      // a `null` hole so the store never sees a non-string `referenceTag`.
+      referenceTag: referenceTags
+        ? ((referenceTags[i] as string | null | undefined) ?? undefined)
+        : undefined,
     }));
 
     const result = deps.store.append(batchId, items);

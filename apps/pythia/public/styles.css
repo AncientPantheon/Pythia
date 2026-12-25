@@ -1215,22 +1215,31 @@ body.landing .work-area .tabpanel { padding: clamp(16px, 2vw, 22px); }
   color: var(--ink-mute); font-size: 14.5px;
 }
 
-/* ── admin layout: responsive (§4.5) — sidebar collapses to a horizontal,
-   scrollable row of nav chips above the pane ─────────────────────────────── */
+/* ── admin layout: responsive (§4.5) — the sidebar stacks as a full-width
+   vertical list ABOVE the pane, matching OuronetUI's admin menu.
+   This deliberately replaces an earlier horizontal scrolling strip: on a phone
+   that strip put most sections off-screen behind a sideways scroll with no
+   affordance, so sections below the first few were effectively undiscoverable.
+   A vertical list costs some scroll depth but every section is reachable and
+   readable, and it keeps the desktop icon+label row shape unchanged. ─────── */
 @media (max-width: 820px) {
   .admin-layout { grid-template-columns: 1fr; }
   .admin-sidebar {
     position: static;
-    flex-direction: row; flex-wrap: nowrap;
-    overflow-x: auto;
-    gap: 8px;
-    padding-bottom: 6px;
+    flex-direction: column;
+    gap: 2px;
+    /* Separate the menu from the pane beneath it, since they now share a column. */
+    padding-bottom: 12px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid var(--line);
   }
   .admin-nav-item {
-    flex: none;
-    border-left: none; border-bottom: 3px solid transparent;
+    width: 100%;
+    /* Roomier tap target than the desktop row — comfortably past the ~44px
+       minimum for touch. */
+    padding: 12px 14px;
+    font-size: 15px;
   }
-  .admin-nav-item--active { border-left-color: transparent; border-bottom-color: var(--accent); }
 }
 
 /* ── Pantheonic Header (standardized two-row) ────────────────────────────────

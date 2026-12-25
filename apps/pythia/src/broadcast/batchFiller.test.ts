@@ -1,6 +1,15 @@
 import { describe, it, expect, vi } from "vitest";
-import { BatchFiller, NODE_MEMPOOL_CAPACITY } from "./batchFiller.js";
+
+// The filler commits its place-and-record pair through this seam; the real export is a
+// passthrough when no database is open, so the default mock below behaves identically
+// while letting one test observe what actually happened inside a single transaction.
+vi.mock("./db.js", () => ({
+  withBroadcastTransaction: vi.fn((fn: () => unknown) => fn()),
+}));
+
+import { BatchFiller, NODE_MEMPOOL_CAPACITY, type BatchFillerOptions } from "./batchFiller.js";
 import type { BatchStore, BatchItem } from "./batchStore.js";
+import { withBroadcastTransaction } from "./db.js";
 import type { MempoolKeyView, MempoolSnapshot } from "./mempoolObserver.js";
 import type { PlacementStore } from "./placements.js";
 
@@ -47,14 +56,37 @@ function makeBatches(queued: QueuedEntry[], placed: PlacedEntry[]): BatchStore {
     markPlaced: vi.fn(),
     markMined: vi.fn(),
     requeue: vi.fn(),
+    sweepExpired: vi.fn(() => 0),
+    prune: vi.fn(() => 0),
   } as unknown as BatchStore;
 }
 
 function makePlacements(): PlacementStore {
-  return { record: vi.fn() } as unknown as PlacementStore;
+  return { record: vi.fn(), prune: vi.fn(() => 0) } as unknown as PlacementStore;
+}
+
+/** How many times a canned store's spied method has been called. */
+function callCount(method: (...args: never[]) => unknown): number {
+  return vi.mocked(method).mock.calls.length;
+}
+
+/** `NODE_MEMPOOL_CAPACITY` pending keys on one target — i.e. no headroom left there. */
+function fullMempoolKeys(targetId: string, url: string): MempoolKeyView[] {
+  return Array.from({ length: NODE_MEMPOOL_CAPACITY }, (_, i) => ({
+    requestKey: `${targetId}-full-${i}`,
+    status: "pending",
+    targetId,
+    url,
+    pool: "upload",
+    placedAt: new Date().toISOString(),
+  }));
 }
 
 describe("BatchFiller", () => {
+  // Expiry is swept in one indexed UPDATE before the queue is read, so the filler no
+  // longer has to see an item to notice its TTL lapsed (which is what lets the read be
+  // bounded at all). The per-item guard stays as belt-and-braces: a row the sweep has
+  // not reached must still never be offered to a node.
   it("marks a queued item past its own TTL expired and never submits it", async () => {
     const item: BatchItem = { index: 0, cmd: expiredCmd(), state: "queued" };
     const batches = makeBatches([{ batchId: "b1", chainId: 0, item }], []);
@@ -70,8 +102,180 @@ describe("BatchFiller", () => {
 
     await filler.tick();
 
-    expect(batches.markExpired).toHaveBeenCalledWith("b1", 0);
+    expect(batches.sweepExpired).toHaveBeenCalledWith(NOW_SECONDS);
     expect(submitFn).not.toHaveBeenCalled();
+  });
+
+  // An unbounded read materializes the ENTIRE backlog on every 15s tick (the defect
+  // design.md measures): the fleet can never accept more than its summed headroom in one
+  // tick, so anything beyond that bound is read, parsed, and thrown away.
+  it("reads no more queued items than the fleet's summed headroom", async () => {
+    const batches = makeBatches([], []);
+    const occupied: MempoolKeyView[] = [
+      { requestKey: "rk-a", status: "pending", targetId: "node-a", url: "https://a", pool: "upload", placedAt: "x" },
+      { requestKey: "rk-b", status: "piling-up", targetId: "node-b", url: "https://b", pool: "upload", placedAt: "x" },
+    ];
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [
+        { id: "node-a", url: "https://a", pool: "upload" },
+        { id: "node-b", url: "https://b", pool: "upload" },
+      ],
+      mempool: { snapshot: () => snapshotWithKeys(occupied) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(batches.allQueuedAcrossBatches).toHaveBeenCalledWith(2 * NODE_MEMPOOL_CAPACITY - 2);
+  });
+
+  it("does not read the queue at all when the whole fleet is out of headroom", async () => {
+    const item: BatchItem = { index: 0, cmd: notExpiredCmd(), state: "queued" };
+    const batches = makeBatches([{ batchId: "b1", chainId: 0, item }], []);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "full-node", url: "https://full", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(fullMempoolKeys("full-node", "https://full")) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(batches.allQueuedAcrossBatches).not.toHaveBeenCalled();
+    // The expiry sweep still runs — it is independent of the fleet's capacity.
+    expect(batches.sweepExpired).toHaveBeenCalledWith(NOW_SECONDS);
+  });
+
+  // Marking the item placed and recording where it landed must commit together: a crash
+  // between them leaves a placed item with no placement record, so nothing can ever
+  // reconcile or recycle it.
+  it("commits the placed mark and the placement record in one transaction", async () => {
+    const item: BatchItem = { index: 0, cmd: notExpiredCmd(), state: "queued" };
+    const batches = makeBatches([{ batchId: "b1", chainId: 0, item }], []);
+    const placements = makePlacements();
+    const transaction = vi.mocked(withBroadcastTransaction);
+    /** Mutations observed *inside* each transaction callback. */
+    const committedTogether: Array<{ markPlaced: number; record: number }> = [];
+    transaction.mockImplementation((fn) => {
+      const before = { markPlaced: callCount(batches.markPlaced), record: callCount(placements.record) };
+      const result = fn();
+      committedTogether.push({
+        markPlaced: callCount(batches.markPlaced) - before.markPlaced,
+        record: callCount(placements.record) - before.record,
+      });
+      return result;
+    });
+
+    try {
+      const filler = new BatchFiller({
+        batches,
+        targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+        mempool: { snapshot: () => emptySnapshot() },
+        placements,
+        submitFn: vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk1"] })),
+        clock: () => NOW_MS,
+      });
+
+      await filler.tick();
+    } finally {
+      transaction.mockImplementation((fn) => fn());
+    }
+
+    expect(committedTogether).toEqual([{ markPlaced: 1, record: 1 }]);
+  });
+
+  // The store commits with `synchronous = FULL`, so every transaction forces an fsync.
+  // Reconciling per item would make a tick that mines 10,000 keys issue 10,000 commits —
+  // far beyond the 15s interval, and since setInterval does not wait, ticks would overlap
+  // and compound. design.md's own guarantee is "one transaction per tick wraps that tick's
+  // state transitions, so the drain costs a handful of fsyncs rather than one per item".
+  it("reconciles every placed item of a tick inside ONE transaction", async () => {
+    const mined = (i: number, requestKey: string): PlacedEntry => ({
+      batchId: "b1",
+      item: { index: i, cmd: undefined, state: "placed", requestKey, targetId: "node-a" },
+    });
+    const batches = makeBatches(
+      [], // nothing queued, so step 4 opens no transaction of its own
+      [
+        mined(0, "rk-mined-a"),
+        mined(1, "rk-mined-b"),
+        // placed on a node that has dropped out of the fleet — recycled, not mined
+        { batchId: "b1", item: { index: 2, cmd: undefined, state: "placed", requestKey: "rk-dead", targetId: "gone" } },
+      ],
+    );
+    const transaction = vi.mocked(withBroadcastTransaction);
+    /** Reconciling mutations observed *inside* each transaction callback. */
+    const perTransaction: Array<{ markMined: number; requeue: number }> = [];
+    transaction.mockImplementation((fn) => {
+      const before = { markMined: callCount(batches.markMined), requeue: callCount(batches.requeue) };
+      const result = fn();
+      perTransaction.push({
+        markMined: callCount(batches.markMined) - before.markMined,
+        requeue: callCount(batches.requeue) - before.requeue,
+      });
+      return result;
+    });
+
+    try {
+      const filler = new BatchFiller({
+        batches,
+        targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+        mempool: {
+          snapshot: () =>
+            snapshotWithKeys([
+              { requestKey: "rk-mined-a", status: "mined", targetId: "node-a", url: "https://a", pool: "upload", placedAt: "x" },
+              { requestKey: "rk-mined-b", status: "mined", targetId: "node-a", url: "https://a", pool: "upload", placedAt: "x" },
+            ]),
+        },
+        placements: makePlacements(),
+        submitFn: vi.fn(),
+        clock: () => NOW_MS,
+      });
+
+      await filler.tick();
+    } finally {
+      transaction.mockImplementation((fn) => fn());
+    }
+
+    // Exactly one transaction, and all three transitions happened inside it — not one
+    // commit per row, and not an empty transaction alongside unwrapped mutations.
+    expect(perTransaction).toEqual([{ markMined: 2, requeue: 1 }]);
+  });
+
+  // Pruning is a cheap indexed DELETE riding the existing tick rather than a new
+  // background loop — but at a 15s cadence it must not run every tick.
+  it("prunes both stores on the first tick, then at most once an hour", async () => {
+    let now = NOW_MS;
+    const batches = makeBatches([], []);
+    const placements = makePlacements();
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => emptySnapshot() },
+      placements,
+      submitFn: vi.fn(),
+      clock: () => now,
+    });
+
+    await filler.tick();
+    expect(batches.prune).toHaveBeenCalledWith(NOW_MS);
+    expect(placements.prune).toHaveBeenCalledWith(NOW_MS);
+
+    now = NOW_MS + 1_800_000; // half an hour later — still inside the window
+    await filler.tick();
+    expect(batches.prune).toHaveBeenCalledTimes(1);
+    expect(placements.prune).toHaveBeenCalledTimes(1);
+
+    now = NOW_MS + 3_600_000; // a full hour after the last prune
+    await filler.tick();
+    expect(batches.prune).toHaveBeenCalledTimes(2);
+    expect(batches.prune).toHaveBeenLastCalledWith(now);
+    expect(placements.prune).toHaveBeenCalledTimes(2);
   });
 
   it("submits a non-expired queued item to an eligible target and records a successful placement", async () => {
@@ -111,7 +315,9 @@ describe("BatchFiller", () => {
       pool: "upload",
       placedAt: new Date().toISOString(),
     }));
-    const submitFn = vi.fn(async () => ({ accepted: 1, keys: ["rk1"] }));
+    // Typed with the real dispatch signature so `.mock.calls[0][0]` is the target argument
+    // rather than an index into `vi.fn`'s inferred zero-arg tuple.
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk1"] }));
     const filler = new BatchFiller({
       batches,
       targets: () => [
@@ -198,7 +404,7 @@ describe("BatchFiller", () => {
     // queued again. With a second target available, it must land on the OTHER one.
     const requeuedItem: BatchItem = { index: 0, cmd: notExpiredCmd(), state: "queued", targetId: "node-a" };
     const batchesTwoTargets = makeBatches([{ batchId: "b1", chainId: 0, item: requeuedItem }], []);
-    const submitTwoTargets = vi.fn(async () => ({ accepted: 1, keys: ["rk1"] }));
+    const submitTwoTargets = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk1"] }));
     const fillerTwoTargets = new BatchFiller({
       batches: batchesTwoTargets,
       targets: () => [
@@ -219,7 +425,7 @@ describe("BatchFiller", () => {
     // beats not trying at all.
     const requeuedItemAlone: BatchItem = { index: 0, cmd: notExpiredCmd(), state: "queued", targetId: "node-a" };
     const batchesOneTarget = makeBatches([{ batchId: "b2", chainId: 0, item: requeuedItemAlone }], []);
-    const submitOneTarget = vi.fn(async () => ({ accepted: 1, keys: ["rk2"] }));
+    const submitOneTarget = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk2"] }));
     const fillerOneTarget = new BatchFiller({
       batches: batchesOneTarget,
       targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],

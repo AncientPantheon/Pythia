@@ -37,3 +37,31 @@ export function isExpired(cmd: unknown, nowSeconds: number): boolean {
     return false;
   }
 }
+
+/**
+ * The epoch-second instant `cmd` expires at (`meta.creationTime + meta.ttl`), or `null`
+ * when any field is missing, non-numeric, or unparseable — the same defensive parse shape
+ * as {@link isExpired}, with `null` as the safe default in place of `false`.
+ *
+ * `BatchStore.append()` stores this in each row's `expires_at`, which is what lets
+ * `sweepExpired()` mark a whole backlog's worth of lapsed items with one indexed `UPDATE`
+ * instead of materializing every item and calling {@link isExpired} on it. `null` means
+ * "unknown deadline", and the sweep never touches such a row — the chain stays the final
+ * arbiter, exactly as above.
+ */
+export function expiryOf(cmd: unknown): number | null {
+  if (typeof cmd !== "object" || cmd === null) return null;
+  const cmdField = (cmd as { cmd?: unknown }).cmd;
+  if (typeof cmdField !== "string") return null;
+  try {
+    const parsed = JSON.parse(cmdField) as {
+      meta?: { creationTime?: unknown; ttl?: unknown };
+    };
+    const creationTime = parsed.meta?.creationTime;
+    const ttl = parsed.meta?.ttl;
+    if (typeof creationTime !== "number" || typeof ttl !== "number") return null;
+    return creationTime + ttl;
+  } catch {
+    return null;
+  }
+}

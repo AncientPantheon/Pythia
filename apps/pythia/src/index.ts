@@ -197,12 +197,19 @@ export const txSenderStore = new TxSenderStore({
   seeds: loadConfigFromDisk().sources.map((s) => ({ url: s.url, label: s.id })),
 });
 
+// The one SQLite database both broadcast stores share. Sharing is NOT an
+// optimization: `getBroadcastDb()` caches one connection per resolved path, and
+// marking an item placed + recording its placement must commit in a single
+// transaction, which is only possible on one connection. Both constructors below
+// therefore receive this identical path string.
+// See docs/work/batch-storage-engine/design.md.
+const broadcastDbPath = join(process.env.PYTHIA_BROADCAST_DIR || "./pythia-broadcast", "broadcast.db");
+
 // Broadcast placements: which Upload-Pool / Observation-Pool target(s) accepted
-// each request key from a `/stoachain/broadcast` partitioned send. File-backed
-// (same atomic temp+rename pattern as the stores above); read by the later
-// fleet-mempool-observer / mempool-reconciliation topics, nothing here yet.
+// each request key from a `/stoachain/broadcast` partitioned send. SQLite-backed;
+// read by the fleet-mempool-observer / mempool-reconciliation topics.
 export const placementStore = new PlacementStore({
-  filePath: process.env.BROADCAST_PLACEMENTS_FILE || "./pythia-broadcast-placements.json",
+  filePath: broadcastDbPath,
 });
 
 // The mempool observer: a background poller over the placements recorded above,
@@ -231,10 +238,11 @@ export const mempoolObserver = new MempoolObserver({
 // a batch is created/appended/finalized over the keyless routes below, and
 // drained by the filler — capacity-aware drip-feed onto whichever broadcast
 // targets currently have headroom, using the SAME mempool observer snapshot
-// above to decide both placement and dead-node/piling-up recycling. File-backed
-// (same atomic temp+rename pattern as the stores above).
+// above to decide both placement and dead-node/piling-up recycling. SQLite-backed,
+// in the SAME database as the placements above (shared connection => atomic
+// place-and-record).
 export const batchStore = new BatchStore({
-  filePath: process.env.BATCH_FILE || "./pythia-batches.json",
+  filePath: broadcastDbPath,
 });
 export const batchFiller = new BatchFiller({
   batches: batchStore,

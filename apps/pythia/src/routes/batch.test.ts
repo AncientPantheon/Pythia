@@ -141,6 +141,60 @@ describe("batch ingestion routes", () => {
     expect(status.queued).toBe(0);
   });
 
+  describe("non-string referenceTags entries are rejected at the route, not bound into SQLite", () => {
+    // Each of these used to reach better-sqlite3's parameter binder: an object
+    // threw RangeError ("Too few parameter values were provided") because a plain
+    // object is read as a named-parameter bag, a boolean threw TypeError, and a
+    // number bound silently — violating the declared `referenceTag?: string` and
+    // round-tripping as a number. The first two escaped as an opaque 500 on a
+    // route whose contract is accept-or-400.
+    for (const [label, tag] of [
+      ["an object", { a: 1 }],
+      ["a boolean", true],
+      ["a number", 7],
+    ] as const) {
+      it(`rejects ${label} referenceTag with 400 and appends nothing`, async () => {
+        const store = new BatchStore({ filePath: path() });
+        const app = appWith(store);
+
+        const createRes = await post(app, "/stoachain/batch", {});
+        const { batchId } = (await createRes.json()) as { batchId: string };
+
+        const res = await post(app, `/stoachain/batch/${batchId}/append`, {
+          cmds: [{ cmd: "cmd-0" }],
+          referenceTags: [tag],
+        });
+
+        expect(res.status).toBe(400);
+        const body = (await res.json()) as { code: string; error: string };
+        expect(body.code).toBe("pythia_validation");
+        expect(typeof body.error).toBe("string");
+
+        const statusRes = await app.request(`/stoachain/batch/${batchId}`);
+        const status = (await statusRes.json()) as BatchStatus;
+        expect(status.queued).toBe(0);
+      });
+    }
+
+    it("treats a null referenceTag as absent so a caller can tag only some cmds", async () => {
+      const store = new BatchStore({ filePath: path() });
+      const app = appWith(store);
+
+      const createRes = await post(app, "/stoachain/batch", {});
+      const { batchId } = (await createRes.json()) as { batchId: string };
+
+      const res = await post(app, `/stoachain/batch/${batchId}/append`, {
+        cmds: [{ cmd: "cmd-0" }, { cmd: "cmd-1" }],
+        referenceTags: [null, "ref-1"],
+      });
+
+      expect(res.status).toBe(200);
+      const statusRes = await app.request(`/stoachain/batch/${batchId}`);
+      const status = (await statusRes.json()) as BatchStatus;
+      expect(status.queued).toBe(2);
+    });
+  });
+
   it("status on an unknown batch id returns 404", async () => {
     const store = new BatchStore({ filePath: path() });
     const app = appWith(store);

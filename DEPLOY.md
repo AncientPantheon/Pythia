@@ -1,10 +1,35 @@
 # Deploying Pythia
 
-Pythia is the read-only, failover-safe StoaChain read gateway. It serves a JSON
-read API (`/healthz`, `/stoachain/rpc`, `/api/v1/getBalance`,
+Pythia is the failover-safe StoaChain gateway. It serves a JSON read API
+(`/healthz`, `/stoachain/rpc`, `/api/v1/getBalance`,
 `/api/v1/getConfirmations`, `/api/v1/connectors`) and a static landing page at
-`/`. It holds no keys and reaches no broadcast/signing surface — it is a gateway,
-not a wallet.
+`/`.
+
+## Custody boundary — read this before you snapshot `/data`
+
+Pythia **holds no signing keys and never signs**. That is enforced rather than
+promised: an invariant scanner walks the whole service source for the
+signing/submit surface and the key-generation entry points
+(`apps/pythia/tests/keyless-invariant.test.ts`), and `PYTHIA_MASTER_KEY` — the
+only thing that unseals the operator codex — is a deploy-env secret that enters
+neither the image nor the volume. It is a gateway, not a wallet.
+
+It is not, however, read-only, and the volume is not a throwaway cache:
+
+- It **relays caller-signed transactions** — `POST /stoachain/send` and
+  `POST /stoachain/broadcast` forward an already-signed payload to an upstream
+  node. Pythia chooses the node; the caller supplied the signature.
+- It takes **temporary custody of third parties' signed commands** — a batch
+  handed to `POST /stoachain/batch` is held in `PYTHIA_BROADCAST_DIR`, **in
+  plaintext at rest**, until each command is mined or its retention window
+  lapses. That custody *is* the delivery guarantee (the caller hands over a batch
+  and walks away), so it cannot be made ephemeral.
+
+Operationally: a snapshot, backup, or debug copy of `/data` carries other
+people's still-mineable signed transactions, plus the sealed vault. Treat such a
+copy as live production data — same access list as the running service, and
+delete debug copies when you are done with them. Nothing here is a
+vulnerability; it is the data-sensitivity fact to plan volume handling around.
 
 ## Deploy target
 
@@ -43,8 +68,7 @@ stack, an ingress), update this section to match it.
 | `PYTHIA_MASTER_KEY` | no† | — | **Base64-encoded 32 bytes** (`openssl rand -base64 32`) — the libsodium secretbox key that seals the credential store + Pythia's Codex at rest. A **deploy-env secret, kept OFF the `/data` volume**. Absent → the store is locked: Pythia serves reads but cannot unseal the hub secret or sign. See [`docs/OPS-master-key.md`](docs/OPS-master-key.md). |
 | `PYTHIA_VAULT_DIR` | no | `/data/vault` (image default) | Directory of `<name>.sealed` entries (hub HMAC secret + Codex), sealed under `PYTHIA_MASTER_KEY`. On the `/data` volume so it survives redeploys. |
 | `PYTHIA_KHRONOTON_DIR` | no | `/data/khronoton` (image default) | The Khronoton cronoton store (`better-sqlite3` db + audit JSONL) — the scheduled-signing schedule + fire history. On the `/data` volume so cronotons survive redeploys. |
-| `BROADCAST_PLACEMENTS_FILE` | no | `/data/broadcast-placements.json` (image default) | Which fleet node took each broadcast `requestKey` — what the fleet mempool observer reads to answer "where does this key live". On the `/data` volume; losing it blinds the observer to every in-flight key. |
-| `BATCH_FILE` | no | `/data/batches.json` (image default) | Durable batch custody: the signed commands Pythia holds until each one is mined. **This is the delivery guarantee** — a caller hands over a batch and walks away, so this MUST be on the `/data` volume. |
+| `PYTHIA_BROADCAST_DIR` | no | `/data/broadcast` (image default) | Home of the shared broadcast `better-sqlite3` database (`broadcast.db`): the broadcast placements (which fleet node took each `requestKey` — what the fleet mempool observer reads to answer "where does this key live") **plus** durable batch custody (third parties' signed commands, **plaintext at rest**, held until each one is mined or its retention window lapses — see [Custody boundary](#custody-boundary--read-this-before-you-snapshot-data)). **The batch custody is the delivery guarantee** — a caller hands over a batch and walks away — so this MUST be on the `/data` volume; losing it also blinds the observer to every in-flight key. |
 | `KHRONOTON_DISABLED` | no | — | Set to `1` to keep the Khronoton engine from starting (kill switch). Absent → the engine boots dormant and ticks with whatever cronotons are scheduled. |
 
 \* The `/admin` connector-manager SSO gate is **optional**: it is wired only when all

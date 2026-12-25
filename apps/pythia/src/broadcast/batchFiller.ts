@@ -1,5 +1,6 @@
 import type { FetchImpl } from "../dial/index.js";
 import type { BatchItem, BatchStore } from "./batchStore.js";
+import { withBroadcastTransaction } from "./db.js";
 import type { MempoolSnapshot } from "./mempoolObserver.js";
 import type { PlacementStore } from "./placements.js";
 import type { TargetSubmitResult } from "./submitToTarget.js";
@@ -12,6 +13,10 @@ import { isExpired } from "./ttl.js";
 export const NODE_MEMPOOL_CAPACITY = 10_000;
 
 const DEFAULT_INTERVAL_MS = 15_000;
+
+/** Retention pruning is cheap and indexed, but at a 15s tick cadence it is still pointless
+ * more than once an hour — so it rides the tick rate-limited rather than on its own loop. */
+const PRUNE_INTERVAL_MS = 3_600_000;
 
 export interface BatchFillerOptions {
   batches: BatchStore;
@@ -53,6 +58,10 @@ export class BatchFiller {
   private readonly clock: () => number;
   private readonly intervalMs: number;
   private timer: ReturnType<typeof setInterval> | undefined;
+  /** When retention was last pruned. Starts at 0 deliberately, so the FIRST tick after
+   * boot prunes: a process that was down for days should clear its backlog of expired
+   * rows immediately, and one extra indexed DELETE at startup costs nothing. */
+  private lastPruneMs = 0;
 
   constructor(opts: BatchFillerOptions) {
     this.batches = opts.batches;
@@ -66,19 +75,15 @@ export class BatchFiller {
   }
 
   async tick(): Promise<void> {
-    const nowSeconds = Math.floor(this.clock() / 1000);
+    const nowMs = this.clock();
+    const nowSeconds = Math.floor(nowMs / 1000);
     const currentTargets = this.targets();
 
-    // Step 1: TTL check first, before touching any node — an expired item is
-    // never submitted, not even once.
-    const stillQueued: Array<{ batchId: string; chainId: number; item: BatchItem }> = [];
-    for (const entry of this.batches.allQueuedAcrossBatches()) {
-      if (isExpired(entry.item.cmd, nowSeconds)) {
-        this.batches.markExpired(entry.batchId, entry.item.index);
-      } else {
-        stillQueued.push(entry);
-      }
-    }
+    // Step 1: TTL check first, before touching any node or even reading the
+    // queue — an item past its own TTL never reaches a node, not even once. One
+    // indexed UPDATE over the lapsed rows, so expiry does not need the backlog
+    // materialized and can therefore coexist with the bounded read below.
+    this.batches.sweepExpired(nowSeconds);
 
     // Step 2: estimated per-target headroom, starting every current target at
     // full capacity and subtracting one per pending/piling-up key already
@@ -95,11 +100,23 @@ export class BatchFiller {
       }
     }
 
-    // Step 3: drip-feed remaining queued items onto targets with headroom, in
+    // Step 3: read only as many queued items as the fleet could possibly take
+    // this tick. Anything beyond the summed headroom would be read, parsed and
+    // dropped, every 15 seconds, for the whole life of the backlog; with no
+    // headroom anywhere there is nothing to read at all.
+    const totalHeadroom = [...headroom.values()].reduce((sum, n) => sum + n, 0);
+    const stillQueued: Array<{ batchId: string; chainId: number; item: BatchItem }> =
+      totalHeadroom > 0 ? this.batches.allQueuedAcrossBatches(totalHeadroom) : [];
+
+    // Step 4: drip-feed those queued items onto targets with headroom, in
     // targets()'s own order, preferring a target other than the item's own
     // prior targetId unless it's the only one with headroom at all.
     for (const entry of stillQueued) {
       const { batchId, chainId, item } = entry;
+      // Belt-and-braces behind step 1's sweep: a row the sweep has not reached
+      // (an unparseable `expires_at`, a race with an in-flight append) must
+      // still never be offered to a node. Checked before any headroom is spent.
+      if (isExpired(item.cmd, nowSeconds)) continue;
       const eligible = currentTargets.filter((t) => (headroom.get(t.id) ?? 0) > 0);
       if (eligible.length === 0) continue;
       const target = eligible.find((t) => t.id !== item.targetId) ?? eligible[0];
@@ -110,29 +127,66 @@ export class BatchFiller {
       const result = await this.submitFn(target, [item.cmd], chainId, this.fetchImpl ?? globalThis.fetch);
       if (result.accepted === 1 && result.keys?.[0]) {
         const key = result.keys[0];
-        this.batches.markPlaced(batchId, item.index, key, target.id);
-        this.placements.record(key, [{ targetId: target.id, url: target.url, pool: target.pool }]);
+        // One transaction per item here, unlike step 5's single per-tick transaction, and
+        // that asymmetry is forced rather than chosen: this loop awaits network I/O per
+        // item, and better-sqlite3 refuses a transaction function that returns a promise
+        // outright ("Transaction function cannot return a promise"), so a tick-wide
+        // transaction cannot span these awaits at all. Even if it could, it would hold a
+        // write transaction open across every node round-trip of the tick, blocking the
+        // routes' own appends for the whole duration.
+        //
+        // The pair itself still commits together: a crash between these two writes would
+        // leave a placed item with no placement record, which nothing could reconcile.
+        withBroadcastTransaction(() => {
+          this.batches.markPlaced(batchId, item.index, key, target.id);
+          this.placements.record(key, [{ targetId: target.id, url: target.url, pool: target.pool }]);
+        });
       }
       // On failure, the item is left queued — reconsidered next tick.
     }
 
-    // Step 4: reconcile already-placed items against the current mempool
+    // Step 5: reconcile already-placed items against the current mempool
     // snapshot — a confirmed-mined item is done, while a dead-node or
     // stalled-piling-up placement is recycled back to queued for the same
     // loop to try elsewhere next tick.
+    //
+    // The whole loop commits as ONE transaction. The store runs `synchronous = FULL`, so
+    // every commit forces an fsync; reconciling per item would make a tick that mines
+    // 10,000 keys issue 10,000 fsyncs — far past the 15s interval, and setInterval does
+    // not wait, so ticks would overlap and compound. `markMined` opening its own
+    // transaction inside this one is safe: better-sqlite3 implements a nested
+    // `db.transaction()` as a SAVEPOINT, so it neither commits early nor throws (verified
+    // empirically — `inTransaction` stays true across the inner calls and an outer
+    // rollback still undoes the inner writes). Purely synchronous, so unlike step 4 this
+    // transaction holds no awaits.
     const currentTargetIds = new Set(currentTargets.map((t) => t.id));
     const mempoolByKey = new Map(snapshot.keys.map((k) => [k.requestKey, k]));
-    for (const { batchId, item } of this.batches.allPlacedAcrossBatches()) {
-      const mempoolKey = item.requestKey ? mempoolByKey.get(item.requestKey) : undefined;
-      if (mempoolKey?.status === "mined") {
-        this.batches.markMined(batchId, item.index);
-      } else if (
-        item.targetId === undefined ||
-        !currentTargetIds.has(item.targetId) ||
-        mempoolKey?.status === "piling-up"
-      ) {
-        this.batches.requeue(batchId, item.index);
-      }
+    // Nothing placed means nothing to reconcile, and an idle fleet is the steady state for
+    // most ticks — so no transaction is opened at all, mirroring step 3's bounded read.
+    const placed = this.batches.allPlacedAcrossBatches();
+    if (placed.length > 0) {
+      withBroadcastTransaction(() => {
+        for (const { batchId, item } of placed) {
+          const mempoolKey = item.requestKey ? mempoolByKey.get(item.requestKey) : undefined;
+          if (mempoolKey?.status === "mined") {
+            this.batches.markMined(batchId, item.index);
+          } else if (
+            item.targetId === undefined ||
+            !currentTargetIds.has(item.targetId) ||
+            mempoolKey?.status === "piling-up"
+          ) {
+            this.batches.requeue(batchId, item.index);
+          }
+        }
+      });
+    }
+
+    // Step 6: retention. Both stores prune with one indexed DELETE each, so this
+    // rides the tick rather than needing its own loop — rate-limited to hourly.
+    if (nowMs - this.lastPruneMs >= PRUNE_INTERVAL_MS) {
+      this.lastPruneMs = nowMs;
+      this.batches.prune(nowMs);
+      this.placements.prune(nowMs);
     }
   }
 

@@ -9,6 +9,82 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.15] — 2026-12-25
+
+### Changed — broadcast custody moves from JSON files to SQLite (measured 677× less disk writing)
+
+`BatchStore` and `PlacementStore` serialized their **entire** state to a JSON file on
+**every** mutation. Since the filler marks each item placed and then mined individually,
+draining a batch cost O(N) full rewrites of an O(N) file. Measured, not estimated:
+
+| Batch | JSON before | SQLite after |
+|---|---|---|
+| 250 | 58 MB | 4.2 MB |
+| 500 | 233 MB | 4.4 MB |
+| 1,000 | 930 MB | 4.8 MB |
+| 2,000 | **3,722 MB** | **5.5 MB** |
+
+Doubling the batch used to quadruple the writes (4.0×); it is now 1.16×, so the quadratic
+is gone and per-item cost *falls* as batches grow. Extrapolated, a 10,000-item batch would
+have cost ~93 GB of writes to move ~4 MB of data. `scripts/bench-broadcast-store.mjs` is
+committed with hard gates (N=2000 under 50 MB, ratio under 2.5×) so this cannot regress.
+
+Both stores now share one `better-sqlite3` database (`PYTHIA_BROADCAST_DIR=/data/broadcast`,
+WAL + `synchronous = FULL`), following the existing Khronoton `db.ts` pattern. One shared
+connection is what makes marking an item placed and recording its placement **atomic** —
+previously two independent JSON writes that could diverge on a crash. A mined item's row is
+`DELETE`d while a `mined_count` column keeps `status()` accurate, so finished batches report
+correct totals at constant storage. Public method signatures are unchanged, so the routes,
+`MempoolObserver` and the existing tests all carry over as the proof behavior did not shift.
+
+Retention now exists at all: placements are pruned at 2.5× the chain's hard 2-day max TTL,
+completed batch summaries at 30 days, and abandoned (never-finalized) batches at 7 days.
+`BATCH_FILE` and `BROADCAST_PLACEMENTS_FILE` are retired in favour of `PYTHIA_BROADCAST_DIR`.
+
+### Fixed — `referenceTags` elements are validated instead of reaching the SQLite binder
+
+A non-string entry in `referenceTags` was bound straight into SQLite. An object produced a
+`RangeError` and a boolean a `TypeError`, both escaping as an opaque **500**; a number bound
+silently and was stored as a number, violating the declared `referenceTag?: string`. Entries
+must now be strings (or `null`/`undefined` to leave one untagged, so partial tagging still
+works); anything else returns `400 {"code":"pythia_validation"}`. **Consumer-visible** —
+callers tagging with numeric IDs must send `String(id)`.
+
+### Fixed — the drain opened one `synchronous = FULL` fsync per item
+
+`BatchFiller`'s reconcile loop called `markMined`/`requeue` per row, each opening its own
+transaction, so a tick retiring 10,000 mined keys forced 10,000 fsyncs — far beyond the 15s
+interval, and `setInterval` does not wait, so ticks overlapped and compounded. The loop now
+commits once per tick (skipped entirely when there is nothing placed, so an idle fleet does
+not open an empty transaction every 15 seconds). Step 4 remains per-item by necessity:
+`better-sqlite3` rejects an async transaction function outright, and step 4 awaits a node
+round-trip per item.
+
+### Fixed — admin menu was unusable on mobile
+
+The admin sidebar collapsed to a horizontally scrolling strip under 820px, putting most
+sections off-screen behind a sideways scroll with no affordance. It now stacks as a
+full-width vertical list above the pane with 12px tap targets, matching OuronetUI's admin
+menu.
+
+### Internal — review round
+
+Five parallel review lenses produced 24 deduplicated findings; each was adversarially
+validated in a fresh context. 14 confirmed and fixed, 1 refuted, 11 ruled stylistic and
+deferred. Beyond the headline items above: the bounded queued read now genuinely bounds
+work (it ordered across a join with no usable index, so SQLite built a temp B-tree over
+every queued row before applying `LIMIT` — confirmed by `EXPLAIN QUERY PLAN`); append index
+assignment no longer runs `COUNT(*)` per chunk; the reconcile read no longer parses every
+placed item's unused signed command; a redundant index was dropped; and the custody-boundary
+notes in `Dockerfile`/`DEPLOY.md` were corrected — they still claimed the image "holds no
+keys and reaches no broadcast/signing surface" while `/data` now holds third parties'
+signed, mineable commands in plaintext until mined. Full record in
+`docs/work/batch-storage-engine/review.md`.
+
+Known and deliberately out of scope: `BatchFiller` still issues one HTTP delivery attempt
+per transaction, sequentially. That is now the dominant throughput ceiling — not storage —
+and is its own topic. Both consumer handoffs state it explicitly.
+
 ## [3.3.14] — 2026-12-25
 
 ### Fixed — the two new durable stores were never pinned to the `/data` volume (deploy blocker)

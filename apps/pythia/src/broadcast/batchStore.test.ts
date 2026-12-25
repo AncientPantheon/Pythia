@@ -2,10 +2,30 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BatchStore } from "./batchStore.js";
+import { BatchStore, QUEUED_ACROSS_BATCHES_SQL } from "./batchStore.js";
+import { getBroadcastDb, BATCH_SUMMARY_RETENTION_MS, ABANDONED_BATCH_TTL_MS } from "./db.js";
 
 let dir: string;
-const path = () => join(dir, "batches.json");
+// A SQLite file, named like one — `db.test.ts` and the bench use the same name.
+const path = () => join(dir, "broadcast.db");
+
+/** Row count straight from the table, bypassing every read path's filtering. */
+const itemRowCount = (): number =>
+  getBroadcastDb(path()).prepare("SELECT COUNT(*) FROM batch_items").pluck().get() as number;
+
+/** The batch row's own running count of how many items it was ever given an index for. */
+const appendedColumn = (batchId: string): number =>
+  getBroadcastDb(path())
+    .prepare("SELECT appended FROM batches WHERE batch_id = ?")
+    .pluck()
+    .get(batchId) as number;
+
+/** Whether one item row still physically exists, regardless of its state. */
+const itemRowExists = (batchId: string, idx: number): boolean =>
+  getBroadcastDb(path())
+    .prepare("SELECT COUNT(*) FROM batch_items WHERE batch_id = ? AND idx = ?")
+    .pluck()
+    .get(batchId, idx) === 1;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "pythia-batchstore-"));
@@ -115,12 +135,21 @@ describe("BatchStore", () => {
     expect(queued).toHaveLength(1);
     expect(queued[0].state).toBe("queued");
     expect(queued[0].cmd).toEqual({ signed: "bytes-123" });
+    // The prior target_id MUST survive the requeue: `batchFiller.ts:122` picks the next
+    // node with `eligible.find((t) => t.id !== item.targetId)`, so if requeue ever cleared
+    // it (a plausible "cleanup"), every recycled item would go straight back to the node
+    // that just failed it — silently, with the whole suite still green.
+    expect(queued[0].targetId).toBe("node-a");
   });
 
   it("durability — a second BatchStore on the same filePath sees a still-queued item's cmd intact", () => {
     const first = new BatchStore({ filePath: path() });
     const batchId = first.create(1);
     first.append(batchId, [{ cmd: { signed: "durable-bytes" }, referenceTag: "durable-ref" }]);
+
+    // Close first, so the second instance cannot be served by a shared in-process
+    // handle — this has to prove a real reopen-from-disk.
+    first.close();
 
     const second = new BatchStore({ filePath: path() });
     const items = second.queuedItems(batchId);
@@ -181,5 +210,304 @@ describe("BatchStore", () => {
         { batchId: batchB, index: 1, requestKey: "req-b1" },
       ].sort((a, b) => a.batchId.localeCompare(b.batchId)),
     );
+  });
+});
+
+/** A signed-command shape carrying its own TTL, the way `append()` receives it. */
+function cmdExpiring(creationTime: number, ttl: number): { cmd: string } {
+  return { cmd: JSON.stringify({ meta: { creationTime, ttl } }) };
+}
+
+describe("BatchStore — mined rows are deleted behind a durable count", () => {
+  it("markMined() removes the item row entirely while status().mined still reports it", () => {
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "x" }, { cmd: "y" }]);
+    store.markPlaced(batchId, 0, "req-x", "node-a");
+
+    store.markMined(batchId, 0);
+
+    // The signed bytes are physically gone, not merely re-stated as "mined"...
+    expect(itemRowExists(batchId, 0)).toBe(false);
+    expect(itemRowExists(batchId, 1)).toBe(true);
+    // ...so neither read path can see it...
+    expect(store.queuedItems(batchId).map((i) => i.index)).toEqual([1]);
+    expect(store.allPlacedAcrossBatches()).toEqual([]);
+    expect(store.allQueuedAcrossBatches().map((x) => x.item.index)).toEqual([1]);
+    // ...yet the batch's totals stay accurate.
+    const status = store.status(batchId)!;
+    expect(status).toMatchObject({ queued: 1, placed: 0, mined: 1 });
+  });
+
+  it("status().mined survives close() and reopening the same file", () => {
+    const first = new BatchStore({ filePath: path() });
+    const batchId = first.create(1);
+    first.append(batchId, [{ cmd: "x" }, { cmd: "y" }]);
+    first.markMined(batchId, 0);
+    first.markMined(batchId, 1);
+    first.finalize(batchId, 2);
+    first.close();
+
+    const second = new BatchStore({ filePath: path() });
+
+    const status = second.status(batchId)!;
+    expect(status).toMatchObject({ total: 2, finalized: true, queued: 0, placed: 0, mined: 2 });
+  });
+
+  it("append() after an item has mined keeps assigning fresh indexes and finalize() still counts it", () => {
+    // The filler drains queued items from a batch that is still being appended to, so a
+    // row can vanish mid-ingestion. If "how many were appended" came from the surviving
+    // rows, the next index would collide with the deleted one and finalize would reject a
+    // correct total.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "first" }]);
+    store.markMined(batchId, 0);
+
+    expect(store.append(batchId, [{ cmd: "second" }])).toEqual({ accepted: 1 });
+
+    expect(store.queuedItems(batchId).map((i) => i.index)).toEqual([1]);
+    expect(store.finalize(batchId, 2)).toEqual({ ok: true, total: 2 });
+  });
+
+  it("the next index comes from a counter ON THE BATCH ROW that still counts deleted rows", () => {
+    // `COUNT(*) FROM batch_items WHERE batch_id = ?` per append chunk is O(rows already
+    // there), so chunked ingestion of a large batch was quadratic in exactly the dimension
+    // this engine exists to remove. The counter replaces it — and because a mined row is
+    // DELETED, the counter must keep counting those rows or the next index collides.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+
+    store.append(batchId, [{ cmd: "a" }, { cmd: "b" }]);
+    expect(appendedColumn(batchId)).toBe(2);
+
+    store.markMined(batchId, 0);
+    store.append(batchId, [{ cmd: "c" }]);
+
+    expect(appendedColumn(batchId)).toBe(3);
+    // The row really is gone, so the count is the batch's own record, not a row tally.
+    expect(itemRowCount()).toBe(2);
+    expect(store.queuedItems(batchId).map((i) => i.index)).toEqual([1, 2]);
+  });
+
+  it("a refused append (finalized / unknown batch) does not move the counter", () => {
+    // The counter is the index allocator: an increment without rows would leave a
+    // permanent hole and make a correct `finalize()` total impossible to reach.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "a" }]);
+    store.finalize(batchId, 1);
+
+    store.append(batchId, [{ cmd: "late" }]);
+
+    expect(appendedColumn(batchId)).toBe(1);
+  });
+
+  it("markMined() on an unknown index leaves mined at 0 — no phantom increment", () => {
+    // mined_count is the only record a mined item ever existed; a blind increment would
+    // let a stray call inflate a batch's totals forever.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "x" }]);
+
+    store.markMined(batchId, 7);
+
+    expect(store.status(batchId)!.mined).toBe(0);
+  });
+});
+
+describe("BatchStore — bounded queued reads", () => {
+  it("allQueuedAcrossBatches(limit) returns the `limit` lowest indexes, while no argument returns everything", () => {
+    // The filler passes its total fleet headroom as the limit; reading more than it can
+    // place is the whole-backlog materialization this engine exists to avoid.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "0" }, { cmd: "1" }, { cmd: "2" }, { cmd: "3" }, { cmd: "4" }]);
+
+    expect(store.allQueuedAcrossBatches(2).map((x) => x.item.index)).toEqual([0, 1]);
+    expect(store.allQueuedAcrossBatches().map((x) => x.item.index)).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it("the limit bounds the WORK, not just the rows returned — the plan has no TEMP B-TREE", () => {
+    // Ordering across the join (`batches.created_at`) could be served by no index, so
+    // SQLite materialized and sorted EVERY queued row — each carrying its ~400-byte
+    // signed `cmd` — before applying LIMIT. On the 15s filler tick that is the whole
+    // backlog, every tick, forever. The plan is the only thing that proves it is gone.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "0" }, { cmd: "1" }, { cmd: "2" }]);
+
+    const plan = (
+      getBroadcastDb(path())
+        .prepare("EXPLAIN QUERY PLAN " + QUEUED_ACROSS_BATCHES_SQL)
+        .all(1) as Array<{ detail: string }>
+    ).map((row) => row.detail);
+
+    expect(plan.join("\n")).not.toContain("TEMP B-TREE");
+    expect(plan.join("\n")).toContain("idx_items_state_seq");
+  });
+
+  it("orders FIFO ACROSS batches — the older batch's items first, then spilling into the newer", () => {
+    // Items are placed oldest-first across the whole backlog, not per batch: a caller's
+    // first batch must drain before a batch appended after it starts getting slots.
+    const store = new BatchStore({ filePath: path() });
+    const older = store.create(1);
+    store.append(older, [{ cmd: "o0" }, { cmd: "o1" }, { cmd: "o2" }]);
+    const newer = store.create(2);
+    store.append(newer, [{ cmd: "n0" }, { cmd: "n1" }]);
+
+    const firstFour = store.allQueuedAcrossBatches(4);
+
+    expect(firstFour.map((x) => [x.batchId, x.item.index])).toEqual([
+      [older, 0],
+      [older, 1],
+      [older, 2],
+      [newer, 0],
+    ]);
+    expect(firstFour.map((x) => x.chainId)).toEqual([1, 1, 1, 2]);
+  });
+});
+
+describe("BatchStore — the reconcile read is a projection", () => {
+  it("allPlacedAcrossBatches() carries no cmd at all, while the queued reads still do", () => {
+    // Its only consumer (`batchFiller`'s step 5) reads requestKey, targetId and index —
+    // never cmd. Placed rows pile up to the fleet's whole mempool capacity, so selecting
+    // and JSON.parse-ing every ~400-byte signed payload just to discard it was the last
+    // unbounded cost on the tick. Asserting `undefined` is how we pin that it is not read.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: { signed: "bytes-123" } }, { cmd: { signed: "bytes-456" } }]);
+    store.markPlaced(batchId, 0, "req-key-1", "node-a");
+
+    const [placed] = store.allPlacedAcrossBatches();
+
+    expect(placed.item.cmd).toBeUndefined();
+    // Structurally still a BatchItem, carrying exactly what the reconciler needs.
+    expect(placed).toEqual({
+      batchId,
+      item: { index: 0, cmd: undefined, state: "placed", requestKey: "req-key-1", targetId: "node-a" },
+    });
+    // ...and the payload itself is untouched on the paths that actually resubmit it.
+    expect(store.allQueuedAcrossBatches()[0].item.cmd).toEqual({ signed: "bytes-456" });
+  });
+});
+
+describe("BatchStore — indexed expiry sweep", () => {
+  it("sweepExpired() flips only rows strictly past their own expires_at and returns the count", () => {
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [
+      { cmd: cmdExpiring(1000, 100), referenceTag: "ref-expired" }, // expires at 1100
+      { cmd: cmdExpiring(1000, 500) }, // expires at 1500
+      { cmd: "no-ttl-metadata" }, // expires_at NULL
+    ]);
+
+    // Boundary: now === expires_at is not yet expired.
+    expect(store.sweepExpired(1100)).toBe(0);
+    expect(store.status(batchId)!.queued).toBe(3);
+
+    expect(store.sweepExpired(1101)).toBe(1);
+
+    const status = store.status(batchId)!;
+    expect(status.queued).toBe(2);
+    expect(status.expiredUndelivered).toEqual([{ index: 0, referenceTag: "ref-expired" }]);
+    expect(store.queuedItems(batchId).map((i) => i.index)).toEqual([1, 2]);
+  });
+
+  it("sweepExpired() clears the swept row's cmd and never touches a placed item", () => {
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: cmdExpiring(1000, 100) }, { cmd: cmdExpiring(1000, 100) }]);
+    store.markPlaced(batchId, 1, "req-1", "node-a");
+
+    expect(store.sweepExpired(5000)).toBe(1);
+
+    expect(store.allPlacedAcrossBatches().map((x) => x.item.index)).toEqual([1]);
+    expect(store.status(batchId)!.expiredUndelivered).toEqual([{ index: 0, referenceTag: undefined }]);
+  });
+});
+
+describe("BatchStore — pruning completed batches", () => {
+  it("prune() deletes a completed batch and its item rows once it is older than the retention window", () => {
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "mined-one" }, { cmd: "doomed-one" }]);
+    store.finalize(batchId, 2);
+    store.markMined(batchId, 0);
+    store.markExpired(batchId, 1);
+
+    // First prune stamps completion; nothing is old enough to delete yet.
+    const completedAt = 1_700_000_000_000;
+    expect(store.prune(completedAt)).toBe(0);
+    expect(store.status(batchId)).toBeDefined();
+
+    expect(store.prune(completedAt + BATCH_SUMMARY_RETENTION_MS + 1)).toBe(1);
+
+    expect(store.status(batchId)).toBeUndefined();
+    // The expired-undelivered row must go with it — the schema has no ON DELETE CASCADE,
+    // so this is checked at the table, not through a read path that filters by batch.
+    expect(itemRowCount()).toBe(0);
+  });
+
+  it("prune() retires a batch abandoned before it was ever finalized, item rows and all", () => {
+    // Nothing else can ever reclaim these: an item whose cmd carries no readable TTL gets
+    // `expires_at IS NULL`, which `sweepExpired` skips and `isExpired` refuses to judge,
+    // so it stays queued with its full signed payload and is re-read every tick forever.
+    // Only an age-based retirement bounds that, and it cannot wait on `finalized`.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "no-ttl-metadata" }, { cmd: cmdExpiring(1000, 100) }]);
+    const createdAt = Date.now();
+
+    expect(store.prune(createdAt + ABANDONED_BATCH_TTL_MS + 1)).toBe(1);
+
+    expect(store.status(batchId)).toBeUndefined();
+    expect(itemRowCount()).toBe(0);
+  });
+
+  it("the abandoned window never shortens a COMPLETED batch's 30-day summary retention", () => {
+    // The two rules must not collide: a batch that ran to completion keeps its summary for
+    // the full retention window even though it was created long before the abandoned cutoff.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "x" }]);
+    store.finalize(batchId, 1);
+    store.markMined(batchId, 0);
+    const createdAt = Date.now();
+    const completedAt = createdAt + 1000;
+    store.prune(completedAt); // stamps completed_at
+
+    expect(store.prune(createdAt + ABANDONED_BATCH_TTL_MS + 1)).toBe(0);
+    expect(store.status(batchId)).toMatchObject({ mined: 1 });
+
+    expect(store.prune(completedAt + BATCH_SUMMARY_RETENTION_MS + 1)).toBe(1);
+  });
+
+  it("prune() leaves a freshly created unfinalized batch alone", () => {
+    // Chunked ingestion means an unfinalized batch is the NORMAL state mid-upload; the
+    // retirement window must only catch genuinely abandoned ones.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "still-being-uploaded" }]);
+    const createdAt = Date.now();
+
+    expect(store.prune(createdAt + ABANDONED_BATCH_TTL_MS - 1)).toBe(0);
+
+    expect(store.status(batchId)!.queued).toBe(1);
+    expect(itemRowCount()).toBe(1);
+  });
+
+  it("prune() leaves a batch with a still-queued item untouched, however old", () => {
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(1);
+    store.append(batchId, [{ cmd: "mined-one" }, { cmd: "still-waiting" }]);
+    store.finalize(batchId, 2);
+    store.markMined(batchId, 0);
+
+    const now = 1_700_000_000_000;
+    store.prune(now);
+
+    expect(store.prune(now + BATCH_SUMMARY_RETENTION_MS * 10)).toBe(0);
+    expect(store.status(batchId)!.queued).toBe(1);
   });
 });
