@@ -9,6 +9,43 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.13] — 2026-12-25
+
+### Added — guaranteed batch delivery (topic 3/3 of `fleet-broadcast` — project complete)
+
+Final topic of the `fleet-broadcast` project (`docs/work/guaranteed-batch-delivery/design.md`).
+Started as "detect a stuck node and resubmit elsewhere," redefined mid-build into real
+custody: Pythia now holds a submitted batch's signed transactions — durably, surviving a
+restart — until each one is either mined or provably expired, and keeps every reachable
+node's mempool topped up from the backlog as room frees.
+
+- New `POST /stoachain/batch` → `{batchId}`, `POST /stoachain/batch/:id/append` (chunked —
+  no single request need carry a whole million-transaction batch),
+  `POST /stoachain/batch/:id/finalize`, `GET /stoachain/batch/:id` (live
+  queued/placed/mined/expired-undelivered counts, with caller-supplied reference tags
+  for correlating failures back to the original intent).
+- New `BatchStore`: per-item durable custody, releasing a transaction's stored bytes the
+  instant *it* mines — not the whole batch.
+- New `BatchFiller`: a capacity-aware drip-feed loop. Checks each queued item's own TTL
+  before ever touching a node (an item past its deadline is marked
+  `expired-undelivered` and never submitted, not even once); estimates per-node
+  headroom against chainweb-node's real `maxNumPending = 10,000` mempool cap (verified
+  against the actual chainweb-node source, not assumed); recycles an item whose node died
+  or stalled back into the backlog for placement elsewhere — dead-node resubmission as an
+  ordinary case of the same loop, not separate code.
+- `submitShardToTarget()` extracted from `broadcast.ts` into its own module so both the
+  route and the filler share one chainweb-submission implementation — the one deliberate,
+  in-project modification to a topic-1 file this release makes (`send.ts` remains
+  untouched throughout, confirmed by diff).
+- New companion handoff for consumers: `docs/HANDOFF-pythia-batch-delivery.md` — what
+  OuronetUI and Khronoton Core must change (chunking, TTL sizing relative to batch size
+  and the chain's hard 2-day TTL ceiling, reference tags, rebuilding rather than resending
+  an expired item).
+
+Caught during build: the keyless-invariant scanner correctly flagged a field literally
+named `submit` (chainweb's own banned write-client method name) — renamed to `submitFn`
+throughout; not a security issue, just a naming collision the scanner is supposed to catch.
+
 ## [3.3.12] — 2026-12-25
 
 ### Added — the federated mempool viewer

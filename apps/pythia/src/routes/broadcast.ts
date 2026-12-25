@@ -1,16 +1,11 @@
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import {
-  assertChainId,
-  DEFAULT_DIAL_TIMEOUT_MS,
-  PythiaValidationError,
-  STOA_NETWORK,
-  type FetchImpl,
-} from "../dial/index.js";
+import { assertChainId, PythiaValidationError, type FetchImpl } from "../dial/index.js";
 import type { TxSenderStore } from "../txsenders/store.js";
 import type { NodePool } from "../pool/nodePool.js";
 import type { PlacementStore } from "../broadcast/placements.js";
 import { resolveBroadcastTargets } from "../broadcast/targets.js";
+import { submitShardToTarget } from "../broadcast/submitToTarget.js";
 import { MAX_RELAY_BODY_BYTES } from "./relay.js";
 
 export interface BroadcastDeps {
@@ -28,13 +23,6 @@ interface PerSourceResult {
   shardSize: number;
   accepted: number;
   failure?: string;
-}
-
-/** Build the chainweb /send path for a host + chain. Mirrors `send.ts`'s private
- * `sendPath` helper — kept local rather than imported so `broadcast.ts` stays a
- * sibling of `send.ts`, not a dependent. */
-function sendPath(host: string, chainId: number): string {
-  return `${host}/chainweb/0.0/${STOA_NETWORK}/chain/${chainId}/pact/api/v1/send`;
 }
 
 /** A cmd's declared `meta.gasLimit`, or `0` on any parse failure — gas-awareness
@@ -154,77 +142,31 @@ export function registerBroadcast(app: Hono, deps: BroadcastDeps): void {
           const shard = shards[idx];
           if (shard.length === 0) return;
 
-          const url = sendPath(target.url, chainId);
-          const body = JSON.stringify({ cmds: shard.map((s) => s.cmd) });
+          const result = await submitShardToTarget(
+            target,
+            shard.map((s) => s.cmd),
+            chainId,
+            fetchImpl,
+          );
 
-          try {
-            const response = await fetchImpl(url, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body,
-              signal: AbortSignal.timeout(DEFAULT_DIAL_TIMEOUT_MS),
-            });
-
-            if (response.status < 200 || response.status >= 300) {
-              const text = await response.text().catch(() => "");
-              perSource.push({
-                sourceId: target.id,
-                url: target.url,
-                pool: target.pool,
-                shardSize: shard.length,
-                accepted: 0,
-                failure: `status ${response.status}: ${text}`,
-              });
-              return;
-            }
-
-            const text = await response.text();
-            let keys: unknown;
-            try {
-              keys = (JSON.parse(text) as { requestKeys?: unknown }).requestKeys;
-            } catch {
-              keys = undefined;
-            }
-            if (
-              !Array.isArray(keys) ||
-              keys.length !== shard.length ||
-              !keys.every((k) => typeof k === "string")
-            ) {
-              perSource.push({
-                sourceId: target.id,
-                url: target.url,
-                pool: target.pool,
-                shardSize: shard.length,
-                accepted: 0,
-                failure: "invalid response shape",
-              });
-              return;
-            }
-
+          if (result.keys !== null) {
             shard.forEach((s, i) => {
-              const key = keys[i] as string;
+              const key = result.keys![i];
               requestKeys[s.originalIndex] = key;
               deps.placements.record(key, [
                 { targetId: target.id, url: target.url, pool: target.pool },
               ]);
             });
-            perSource.push({
-              sourceId: target.id,
-              url: target.url,
-              pool: target.pool,
-              shardSize: shard.length,
-              accepted: shard.length,
-            });
-          } catch (err) {
-            perSource.push({
-              sourceId: target.id,
-              url: target.url,
-              pool: target.pool,
-              shardSize: shard.length,
-              accepted: 0,
-              failure: err instanceof Error ? err.message : String(err),
-            });
           }
+
+          perSource.push({
+            sourceId: target.id,
+            url: target.url,
+            pool: target.pool,
+            shardSize: shard.length,
+            accepted: result.accepted,
+            ...(result.failure === undefined ? {} : { failure: result.failure }),
+          });
         }),
       );
 

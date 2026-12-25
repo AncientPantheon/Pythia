@@ -48,6 +48,11 @@ import { TxSenderStore } from "./txsenders/store.js";
 import { PlacementStore } from "./broadcast/placements.js";
 import { MempoolObserver } from "./broadcast/mempoolObserver.js";
 import { registerMempoolPublic } from "./routes/mempoolPublic.js";
+import { BatchStore } from "./broadcast/batchStore.js";
+import { BatchFiller } from "./broadcast/batchFiller.js";
+import { registerBatch } from "./routes/batch.js";
+import { submitShardToTarget } from "./broadcast/submitToTarget.js";
+import { resolveBroadcastTargets } from "./broadcast/targets.js";
 import { loadConfigFromDisk } from "./config/index.js";
 import { loadHubConfig, HubServiceClient } from "./hub/serviceClient.js";
 import { detectEgressIp, cachedEgressIp } from "./hub/egressIp.js";
@@ -220,6 +225,23 @@ export const mempoolObserver = new MempoolObserver({
       ]),
     );
   },
+});
+
+// Durable chunked-batch custody (docs/work/guaranteed-batch-delivery/design.md):
+// a batch is created/appended/finalized over the keyless routes below, and
+// drained by the filler — capacity-aware drip-feed onto whichever broadcast
+// targets currently have headroom, using the SAME mempool observer snapshot
+// above to decide both placement and dead-node/piling-up recycling. File-backed
+// (same atomic temp+rename pattern as the stores above).
+export const batchStore = new BatchStore({
+  filePath: process.env.BATCH_FILE || "./pythia-batches.json",
+});
+export const batchFiller = new BatchFiller({
+  batches: batchStore,
+  targets: () => resolveBroadcastTargets({ txSenders: txSenderStore, pool: nodePool }),
+  mempool: mempoolObserver,
+  placements: placementStore,
+  submitFn: submitShardToTarget,
 });
 
 // The verifier registry: the ancient-admin-curated Apollo-ownership verify
@@ -520,6 +542,7 @@ registerHealthz(app, {
 registerRead(app, { pool: nodePool });
 registerSend(app, { store: txSenderStore });
 registerBroadcast(app, { txSenders: txSenderStore, pool: nodePool, placements: placementStore });
+registerBatch(app, { store: batchStore });
 registerPoll(app, { pool: nodePool });
 registerConnectors(app, { store: connectorStore });
 registerStats(app, statsStore);
@@ -573,6 +596,10 @@ txTracker.start();
 // above) — serves the admin viewer + public per-pool-totals endpoint from a
 // cache, never a live poll per request.
 mempoolObserver.start();
+
+// Begin the batch filler's capacity-aware drip-feed loop (see `batchFiller`
+// above) — mirrors `mempoolObserver.start()`'s cadence/shape exactly.
+batchFiller.start();
 
 // Begin the ~60s usage-report loop (drains the slot window → hub; toggle-gated).
 usageReporter.start();

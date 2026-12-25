@@ -125,5 +125,15 @@ acceptance if the non-admin fleet grows beyond known, vetted operators.**
 2. `fleet-mempool-observer` — the mempool viewer: per-node, per-key
    mempool/confirmation state, admin page + public API, built on (1)'s
    placement records.
-3. `mempool-reconciliation` — detect stuck/dead-node transactions from (2)'s
-   tracked state and resubmit them elsewhere automatically.
+3. `guaranteed-batch-delivery` — **redefined from the original
+   `mempool-reconciliation` scope** (2026-12-25, owner conversation): what
+   started as "detect a stuck node and resubmit elsewhere" grew into Pythia
+   taking full custody of a submitted batch — durable per-transaction storage
+   until mined, chunked ingestion for batches too large for one request
+   (thousands to, eventually, millions of transactions), and a capacity-aware
+   filler that keeps every reachable node's mempool topped up from the
+   backlog as room frees. Dead-node resubmission is now a special case of
+   this filler, not a separate mechanism. See
+   `docs/work/guaranteed-batch-delivery/design.md` and the consumer-facing
+   `docs/HANDOFF-pythia-batch-delivery.md` (for OuronetUI/Khronoton, who must
+   change how they construct and poll batches to use this).
