@@ -79,3 +79,18 @@
   `DEFAULT_PILING_UP_AFTER_MS` (5 min) is tuned for a mempool viewer's notion of "stalled" rather
   than for batch recycling. (context: surfaced in the same analysis; revisit when: tuning batch
   delivery, or if re-offer churn shows up in node logs)
+- 2026-12-26 **a change to `deploy/host/pythia-deploy.sh` always takes effect ONE DEPLOY LATE, and
+  can corrupt the deploy that applies it.** The systemd unit runs the script straight out of the
+  repo checkout (`ExecStart=/opt/pythia/deploy/host/pythia-deploy-scan.sh`), and the script does
+  `git fetch && git reset --hard origin/main` at line 97-100 — *inside itself*. Bash has already
+  parsed the running script, so (a) the deploy that ships a deployer change executes the PREVIOUS
+  version, and (b) bash reads scripts incrementally by byte offset, so rewriting the file mid-run
+  can resume at a stale offset in new content and execute garbage or skip lines. This already cost a
+  real incident: the v3.3.16 deploy — the release whose entire point was the organ-adoption ladder —
+  ran v3.3.15's all-or-nothing installer, because `pythia-deploy.sh` changed +138/-20 in that very
+  commit, so Codex could not have been adopted no matter what. Fix: have `pythia-deploy-scan.sh`
+  copy `pythia-deploy.sh` to a temp file and exec THAT, so the executing file is never the file
+  being rewritten (a re-exec with an env guard also works but has to carry $ID/$LOG across).
+  NOTE the transition deploy itself is exposed to (b), so land this on its own, not bundled.
+  (context: diagnosed while the operator asked why Codex still was not on latest; revisit when:
+  touching deploy/host/* at all — and do it before the next deployer change, not after)
