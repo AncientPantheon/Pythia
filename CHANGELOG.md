@@ -9,6 +9,48 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.18] — 2026-12-26
+
+### Fixed — a long batch drain re-offered every leg it had not yet reached, once per overlapping tick
+
+Found while answering the Ouronet Hub's adoption questions for a 753-leg single-chain fan, by
+measuring the filler rather than reading it.
+
+`BatchFiller.tick()` awaits one node round-trip **per item**, so draining a real backlog takes far
+longer than the 15s interval — and `setInterval` does not wait for the previous callback. The next
+tick then read the same rows the in-flight tick had not reached yet (they are still `queued` until
+it gets to them) and offered every one of them to a node a second time. Measured: two overlapping
+ticks offered 20 items **40 times**, interleaved one-for-one; a 753-leg drain spans enough ticks for
+each leg to be re-offered many times over. Chainweb dedups by transaction hash, so nothing executed
+twice on chain — but the duplicate round-trips compounded against the one node the backlog was
+already pointed at, which is the opposite of the headroom-aware pacing the class exists for.
+
+`tick()` is now reentrant-safe: an overlapping call returns immediately, changing no state, because
+the in-flight tick is already doing the work it would have duplicated.
+
+### Fixed — one dead-but-listed node could absorb an entire batch, every tick, indefinitely
+
+Placement prefers a target other than the item's own prior `targetId`, and a never-placed item has
+none — so **every leg of a fresh batch resolves to the same first eligible target**. If that target
+was unreachable but still listed as enabled/usable, each failed delivery left the leg `queued`, the
+next leg resolved to the same target, and the next tick repeated the whole thing: the entire backlog
+spent probing one broken node forever, with nothing offered anywhere else. Verified: 3 queued legs,
+2 targets, first one dead → all 3 went to the dead node.
+
+A target whose delivery attempt fails is now skipped for the remainder of that tick — one probe per
+tick instead of the whole batch — and is retried on the next tick, so a node that recovers is not
+written off permanently.
+
+### Known and unchanged (documented for consumers)
+
+Neither fix changes the intake *rate*. Batch delivery is still one single-cmd request per leg,
+awaited sequentially, concentrated on the first target with headroom — so batch trades intake speed
+for durable custody, while `broadcast` shards across every reachable target and fires the shards in
+parallel (`Promise.allSettled`), each shard one request carrying many cmds. For a large fan,
+broadcast is far faster at intake and batch is far safer; which one wins depends on whether the
+chain's own block-gas ceiling is already the binding constraint. See
+`docs/HANDOFF-pythia-to-hub-batch-adoption.md` for the full consumer-facing analysis.
+
 ## [3.3.17] — 2026-12-26
 
 ### Added — the StoaChain mempool is now readable from the public page

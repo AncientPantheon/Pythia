@@ -83,6 +83,59 @@ function fullMempoolKeys(targetId: string, url: string): MempoolKeyView[] {
 }
 
 describe("BatchFiller", () => {
+  // A tick that drains a large backlog issues one awaited request PER ITEM, so it
+  // routinely outlives its own 15s interval — and `setInterval` does not wait. Without
+  // a reentrancy guard the next tick reads the same still-`queued` rows the in-flight
+  // tick has not reached yet and offers them to a node a second time. Chainweb dedups
+  // by hash so nothing executes twice on chain, but the wasted round-trips compound
+  // with every overlapping tick, against the one node the backlog is already pointed at.
+  it("never offers the same queued item twice when a slow tick overlaps the next one", async () => {
+    const items = new Map<number, BatchItem>();
+    for (let i = 0; i < 20; i += 1) items.set(i, { index: i, cmd: notExpiredCmd(), state: "queued" });
+    const batches = {
+      allQueuedAcrossBatches: vi.fn((limit: number) =>
+        [...items.values()]
+          .filter((it) => it.state === "queued")
+          .slice(0, limit)
+          .map((item) => ({ batchId: "b1", chainId: 0, item })),
+      ),
+      allPlacedAcrossBatches: vi.fn(() => []),
+      markExpired: vi.fn(),
+      // Mirrors SQLite: a placed row leaves the queued read immediately.
+      markPlaced: vi.fn((_b: string, index: number) => {
+        const it = items.get(index);
+        if (it) it.state = "placed";
+      }),
+      markMined: vi.fn(),
+      requeue: vi.fn(),
+      sweepExpired: vi.fn(() => 0),
+      prune: vi.fn(() => 0),
+    } as unknown as BatchStore;
+
+    const offered: number[] = [];
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async (_t, cmds) => {
+      const index = [...items.values()].findIndex((it) => it.cmd === cmds[0]);
+      offered.push(index);
+      await new Promise((resolve) => setTimeout(resolve, 2)); // a node round-trip
+      return { accepted: 1, keys: [`rk-${index}`] };
+    });
+
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    await Promise.all([filler.tick(), filler.tick()]);
+
+    expect(offered).toHaveLength(20);
+    expect(new Set(offered).size).toBe(20);
+  });
+
+
   // Expiry is swept in one indexed UPDATE before the queue is read, so the filler no
   // longer has to see an item to notice its TTL lapsed (which is what lets the read be
   // bounded at all). The per-item guard stays as belt-and-braces: a row the sweep has
@@ -334,6 +387,44 @@ describe("BatchFiller", () => {
 
     expect(submitFn).toHaveBeenCalledTimes(1);
     expect(submitFn.mock.calls[0][0]).toMatchObject({ id: "spare-node" });
+  });
+
+  it("stops offering to a target that failed this tick, so one dead node cannot eat the whole batch", async () => {
+    // Placement prefers a target other than the item's own prior `targetId`, and a
+    // never-placed item has none — so every item of a FRESH batch resolves to the
+    // same first eligible target. If that target is dead but still listed, a failed
+    // submit leaves the item queued and the next item resolves to it again: the whole
+    // backlog is spent probing one broken node, every tick, forever. A target that
+    // has already failed this tick is therefore skipped for the rest of it.
+    const items: BatchItem[] = [0, 1, 2].map((index) => ({ index, cmd: notExpiredCmd(), state: "queued" }));
+    const batches = makeBatches(
+      items.map((item) => ({ batchId: "b1", chainId: 0, item })),
+      [],
+    );
+    const offers: string[] = [];
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async (target) => {
+      offers.push(target.id);
+      return target.id === "dead-node"
+        ? { accepted: 0, keys: null }
+        : { accepted: 1, keys: [`rk-${offers.length}`] };
+    });
+
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [
+        { id: "dead-node", url: "https://dead", pool: "upload" },
+        { id: "live-node", url: "https://live", pool: "upload" },
+      ],
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(offers.filter((id) => id === "dead-node")).toHaveLength(1);
+    expect(offers.filter((id) => id === "live-node")).toHaveLength(2);
   });
 
   it("marks a placed item mined once the mempool snapshot reports it mined", async () => {

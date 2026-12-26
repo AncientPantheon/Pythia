@@ -58,6 +58,8 @@ export class BatchFiller {
   private readonly clock: () => number;
   private readonly intervalMs: number;
   private timer: ReturnType<typeof setInterval> | undefined;
+  /** True while a `tick()` is in flight. See the reentrancy guard in `tick()`. */
+  private ticking = false;
   /** When retention was last pruned. Starts at 0 deliberately, so the FIRST tick after
    * boot prunes: a process that was down for days should clear its backlog of expired
    * rows immediately, and one extra indexed DELETE at startup costs nothing. */
@@ -74,7 +76,34 @@ export class BatchFiller {
     this.intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS;
   }
 
+  /**
+   * One drain pass. **Reentrant calls return immediately**, and that guard is
+   * load-bearing rather than defensive: step 4 awaits one node round-trip PER
+   * ITEM, so a tick draining a real backlog (a 753-leg batch at ~300ms a leg is
+   * ~4 minutes) routinely outlives the 15s interval — and `setInterval` does not
+   * wait for the previous callback. Without this, the next tick reads the same
+   * rows the in-flight tick has not reached yet, because they are still `queued`
+   * until it gets to them, and offers every one of them to a node a SECOND time.
+   * Measured before the guard existed: two overlapping ticks offered 20 items 40
+   * times, interleaved one-for-one. Chainweb dedups by transaction hash so
+   * nothing executes twice on chain, but the duplicate round-trips compound with
+   * every further overlapping tick, aimed at the one node the backlog is already
+   * pointed at — the opposite of the headroom-aware pacing this class exists for.
+   *
+   * Skipping is the right failure mode: no state changes, and the in-flight tick
+   * is already doing the work the skipped one would have duplicated.
+   */
   async tick(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      await this.drain();
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async drain(): Promise<void> {
     const nowMs = this.clock();
     const nowSeconds = Math.floor(nowMs / 1000);
     const currentTargets = this.targets();
@@ -111,13 +140,26 @@ export class BatchFiller {
     // Step 4: drip-feed those queued items onto targets with headroom, in
     // targets()'s own order, preferring a target other than the item's own
     // prior targetId unless it's the only one with headroom at all.
+    // A target whose delivery attempt already failed this tick. Placement prefers a target
+    // other than the item's own prior `targetId`, and a never-placed item has
+    // none — so every item of a FRESH batch resolves to the same first eligible
+    // target. A dead-but-still-listed target would therefore absorb the whole
+    // backlog one failed round-trip at a time, every tick, with nothing else ever
+    // offered anywhere: the failure leaves the item `queued`, so the next tick
+    // repeats it. Skipping a target for the rest of the tick costs one probe per
+    // tick instead of the entire batch, and still retries it on the next one (a
+    // node that recovers must not be written off permanently).
+    const failedThisTick = new Set<string>();
+
     for (const entry of stillQueued) {
       const { batchId, chainId, item } = entry;
       // Belt-and-braces behind step 1's sweep: a row the sweep has not reached
       // (an unparseable `expires_at`, a race with an in-flight append) must
       // still never be offered to a node. Checked before any headroom is spent.
       if (isExpired(item.cmd, nowSeconds)) continue;
-      const eligible = currentTargets.filter((t) => (headroom.get(t.id) ?? 0) > 0);
+      const eligible = currentTargets.filter(
+        (t) => (headroom.get(t.id) ?? 0) > 0 && !failedThisTick.has(t.id),
+      );
       if (eligible.length === 0) continue;
       const target = eligible.find((t) => t.id !== item.targetId) ?? eligible[0];
 
@@ -141,8 +183,12 @@ export class BatchFiller {
           this.batches.markPlaced(batchId, item.index, key, target.id);
           this.placements.record(key, [{ targetId: target.id, url: target.url, pool: target.pool }]);
         });
+      } else {
+        // Left queued and reconsidered next tick — but this target is now out of
+        // the running for the rest of THIS tick, so the remaining backlog goes
+        // somewhere that works instead of repeating the same failure.
+        failedThisTick.add(target.id);
       }
-      // On failure, the item is left queued — reconsidered next tick.
     }
 
     // Step 5: reconcile already-placed items against the current mempool

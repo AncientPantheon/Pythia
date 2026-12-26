@@ -61,3 +61,21 @@
   this suite is what gates deploys — a flake here either blocks a good deploy or trains us to re-run
   until green, which is worse. (context: not reproducible in 6 attempts; revisit when: it recurs —
   capture the FULL log, or run with `--reporter=json --outputFile` to name the test)
+- 2026-12-26 batch delivery concentrates a fresh batch on ONE node and is strictly sequential.
+  `BatchFiller` step 4 prefers a target other than the item's own prior `targetId`, and a
+  never-placed item has none, so every leg of a new batch resolves to `eligible[0]`; and each leg is
+  its own awaited single-cmd request. Measured: a 753-leg batch = 753 sequential requests, all to
+  `upload-a`, 0 to the other 8 targets. Spreading them would NOT raise throughput while the loop is
+  sequential (one request in flight either way) — the real win is request batching (many cmds per
+  POST, as `broadcast` already does) plus bounded concurrency. v3.3.18 fixed the two correctness
+  consequences (duplicate re-offers, dead-node absorption) but not the rate. (context: surfaced
+  answering the hub's 753-leg adoption questions; revisit when: a consumer's intake rate becomes the
+  binding constraint rather than chain block-gas, or when doing the per-transaction request batching
+  already noted in the intake spec §8)
+- 2026-12-26 a leg placed but unmined for >5 min is marked `piling-up` and REQUEUED by the filler,
+  then re-offered. For a large batch whose mining takes 15-30 min that is normal, not exceptional,
+  so legs cycle placed->queued->placed several times, each cycle costing a round-trip. Harmless on
+  chain (same signed cmd = same hash = idempotent) but it is avoidable churn, and
+  `DEFAULT_PILING_UP_AFTER_MS` (5 min) is tuned for a mempool viewer's notion of "stalled" rather
+  than for batch recycling. (context: surfaced in the same analysis; revisit when: tuning batch
+  delivery, or if re-offer churn shows up in node logs)
