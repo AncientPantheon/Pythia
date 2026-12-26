@@ -139,7 +139,17 @@ export function registerMempoolPublic(app: Hono, deps: MempoolPublicDeps): void 
 
     const { upload, observation } = totals;
     const pending = upload.pending + observation.pending;
+    const pilingUp = upload.pilingUp + observation.pilingUp;
     const capacity = NODE_MEMPOOL_CAPACITY * targets.length;
+    // Occupancy is UNMINED, i.e. pending + piling-up — not `pending` alone. A
+    // piling-up key is simply one that has been pending past the stall
+    // threshold; it still holds the slot it was placed in, and `BatchFiller`
+    // already subtracts it from a target's headroom for exactly that reason
+    // (`status === "pending" || status === "piling-up"`). Dividing by `pending`
+    // alone made a fleet whose every key was stuck report "0 pending · 0.0%
+    // utilisation" while 23 keys sat unresolved — the headline reading idle at
+    // the one moment it must not. A mined key occupies nothing and is excluded.
+    const occupied = pending + pilingUp;
 
     return c.json({
       fleet: {
@@ -150,7 +160,7 @@ export function registerMempoolPublic(app: Hono, deps: MempoolPublicDeps): void 
         nodes: targets.length,
         // An empty fleet divides by zero; the landing page renders this number
         // directly, so it must read 0, never NaN or Infinity.
-        utilisation: capacity === 0 ? 0 : pending / capacity,
+        utilisation: capacity === 0 ? 0 : occupied / capacity,
       },
       upload,
       observation,

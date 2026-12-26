@@ -9,6 +9,29 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.3.19] — 2026-12-27
+
+### Fixed — a stuck fleet reported 0% utilisation
+
+The public mempool view divided `pending` by capacity. A **piling-up** key is simply one that has
+been pending past the stall threshold — it is still unmined and still holds the slot it was placed
+in, and `BatchFiller` already subtracts it from a target's headroom for exactly that reason
+(`status === "pending" || status === "piling-up"`). The headline did not agree with the filler.
+
+Seen live: 8 nodes, 23 keys piling up, every per-node bar reading "keys piling up" — and the three
+headline tiles reading **0 pending · 0 mined · 0.0% utilisation**. The summary said idle at the one
+moment it must not, which is the reassuring-but-false readout this panel exists to prevent.
+
+`utilisation` is now `(pending + pilingUp) / capacity`. A mined key occupies nothing and is still
+excluded. The per-state tiles are unchanged and stay separate — this was only ever about the
+headline disagreeing with its own detail.
+
+Note what this does NOT change: `piling-up` still cannot distinguish a transaction a node is
+holding from one that is gone. `pollConfirmations` says so in its own doc — an unmined key absent
+from the poll result is a legitimate `pending` at depth 0 — so an expired or evicted transaction
+polls identically to one mined but shallower than `finalityDepth`. Batch items are swept against
+the TTL inside the signed command; broadcast placements are not. Recorded in `docs/work/backlog.md`.
+
 ## [3.3.18] — 2026-12-26
 
 ### Fixed — a long batch drain re-offered every leg it had not yet reached, once per overlapping tick

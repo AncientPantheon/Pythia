@@ -307,6 +307,32 @@ describe("GET /api/mempool", () => {
     expect(body.fleet.utilisation).toBeCloseTo(1 / (NODE_MEMPOOL_CAPACITY * 2), 12);
   });
 
+  it("counts piling-up keys as occupied capacity — a stuck fleet must not read 0% utilisation", async () => {
+    // A piling-up key is UNMINED and still occupying the slot it was placed in;
+    // `BatchFiller` already treats it that way when it estimates headroom
+    // (`status === "pending" || status === "piling-up"` decrements the target).
+    // Counting only `pending` here made a fleet whose every key was stuck read
+    // "0 pending · 0.0% utilisation" — the headline saying idle while nothing
+    // could move, which is precisely the reassuring-but-false readout this whole
+    // panel exists to stop. Observed live on 8 nodes with 23 keys piling up.
+    const keys = [
+      key({ requestKey: "stuck-1", status: "piling-up" }),
+      key({ requestKey: "stuck-2", status: "piling-up" }),
+      key({ requestKey: "live-1" }),
+      key({ requestKey: "done-1", status: "mined" }),
+    ];
+
+    const res = await appFor(keys, [{ id: SECRET_ID }]).request("/api/mempool");
+    const body = (await res.json()) as MempoolPublicBody;
+
+    // 2 piling-up + 1 pending occupy a slot; the mined one does not.
+    expect(body.fleet.utilisation).toBeCloseTo(3 / NODE_MEMPOOL_CAPACITY, 12);
+    // The per-state tiles stay separate and honest — this is about the headline.
+    expect(body.fleet.pending).toBe(1);
+    expect(body.fleet.pilingUp).toBe(2);
+    expect(body.fleet.mined).toBe(1);
+  });
+
   it("reads 0% rather than NaN or Infinity when the fleet has no targets at all", async () => {
     // A misconfigured/empty fleet divides pending by zero. The landing page
     // renders this number directly, so NaN/Infinity would surface as garbage.

@@ -94,3 +94,17 @@
   NOTE the transition deploy itself is exposed to (b), so land this on its own, not bundled.
   (context: diagnosed while the operator asked why Codex still was not on latest; revisit when:
   touching deploy/host/* at all — and do it before the next deployer change, not after)
+- 2026-12-27 "piling up" cannot distinguish a transaction a node is still holding from one that is
+  GONE. `pollConfirmations` documents it plainly — "an unmined key (absent from the poll result) is
+  a legitimate `pending` at depth 0, not an error" — so a key whose TTL lapsed, or that a node
+  evicted, or that was never really accepted, polls identically to one mined but shallower than
+  `finalityDepth` (6). After 5 minutes all of them read `piling-up`, forever. Batch items escape
+  this (the filler requeues a piling-up item and `sweepExpired` then marks it `expired-undelivered`
+  using the TTL inside the signed cmd), but **broadcast placements have no TTL awareness at all** —
+  nothing sweeps them, so they sit as "piling up" until the 5-day `PLACEMENT_RETENTION_MS` eviction
+  added in v3.3.18. Observed live: 23 keys, 0 mined, fanned 4/4/3/3/3/2/2/2 across all 8 nodes (the
+  broadcast round-robin signature). Fix: parse `meta.creationTime`/`meta.ttl` at placement time and
+  give `MempoolStatus` an `expired` state, so the panel says "expired, never mined" rather than
+  implying a node is still trying. (context: surfaced when the operator asked whether unmineable
+  transactions were clogging the mempool — the honest answer needed three code reads; revisit when:
+  touching MempoolObserver, or the first time someone has to ask this question again)
