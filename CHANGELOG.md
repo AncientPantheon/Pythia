@@ -9,6 +9,81 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.4.0] — 2026-12-27
+
+### Added — `POST /stoachain/simulate-batch`, a batched `/local` gas-simulation lane
+
+Requested by OuronetUI (`docs/HANDOFF-ouronetui-batched-local-simulation.md`). A gas limit must be
+baked into a command *before* it is signed, and only a node can supply the figure — so OuronetUI
+made one `/local` call per transaction, sequentially, to one node: **~15.6 s for a 220-transaction
+dispersal**. Chainweb has no batched `/local` (an array body and `{cmds:[…]}` both 400; `{cmds:[…]}`
+exists only on `/send`, which submits), so Pythia is the only place the fan-out can live.
+
+N pre-built envelopes in one request, fanned across the hub fleet via `NodePool.pickReadPair()`
+(called once **per command**, so its existing rotation spreads the batch for free), bounded
+concurrency, **index-aligned** results that are never reordered. A per-command failure is a result,
+not a thrown batch. Nothing is signed and nothing is submitted.
+
+**Measured, 220 real envelopes against live nodes: 1,889 ms at 16-way**, all 220 OK and aligned —
+against ~15.6 s today. 8-way is 2,033 ms and 32-way is 2,016 ms, so the default of 16 is the
+empirical sweet spot rather than a guess.
+
+Envelopes, not `code`: `/stoachain/read` builds its own command with EMPTY SIGS, and a simulation's
+gas depends on the signers and the capability list, so a command Pythia builds measures a different
+transaction. `cmd` is forwarded byte-for-byte — never parsed and re-stringified — because the node
+verifies `hash == blake2b(cmd)` even with `signatureVerification=false` (confirmed live: a
+mismatched hash returns `400 Validation failed: Hash Mismatch`).
+
+Three deliberate deviations from the request, all argued in
+`docs/work/batched-local-simulation/design.md`:
+- **It is GATED.** "Keyless" in Pythia means she holds no SIGNING KEYS, never that a lane is
+  unauthenticated. One request here becomes up to 250 concurrent round trips against operator
+  hardware, and per-slot usage only *earns* on keyed traffic — ungated, operators would do the work
+  for nothing. Costs the consumer nothing: its submit path is already gated.
+- **The node body nests under `response`** rather than being spread, so a future node field named
+  `index` cannot silently break alignment, and `response.metaData.blockHeight` stays visible.
+- **Cap 250, with a 4 MiB body ceiling for this lane only**, so the COUNT cap is always the one that
+  fires — a byte-limit 413 names bytes, which tells a caller nothing about how to chunk.
+
+### Fixed — per-command slot attribution
+
+A 220-command batch books **220** slot usages across slots, not one. The existing single
+`servedSlotId` per request could not express it, and getting this wrong would have mis-paid the
+whole fleet. `pyth/meter.ts` keeps ownership of the money path and records one entry per served
+command, with the existing rules unchanged: keyed pondus earns, anonymous is counted and never
+earns, a non-hub id never earns.
+
+### Security — a CRITICAL caught in review before release
+
+The first implementation booked the node's `gas` field without checking `result.status`. A FAILED
+Pact `/local` reports the entire gas **ceiling** as consumed — the defect that once over-minted
+~33,000 Stoicism on chain and left a standing 464× mint-farming vector, which `gasFromLocalResponse`
+exists to prevent. This lane was strictly worse than the single read it mirrors: `meta.gasLimit`
+lives inside the caller's own `cmd` and is never inspected, the lane is gated so all its traffic is
+keyed (the minting path), and one request carries up to 250 of them — ~1.25 M pondus per request
+against ~2,700 honest. It would also have fired on honest traffic, since a chain-refused simulation
+is expected output here. Gas now goes through the guard. Both review lenses found this
+independently; the route's own test had enshrined it.
+
+Also from that review: node answers are truncated at 256 KiB instead of buffered unbounded; the
+node's HTTP status and a body snippet now ride on every result (a hash mismatch is plain text, and
+collapsing it to "non-JSON body" discarded the one diagnostic that names it); `servedSlotId` is
+reported on error results too; a node 4xx/5xx is no longer booked as a successful slot read; `sigs`
+is validated; and a non-finite `maxConcurrency` falls back instead of yielding zero workers.
+
+### Added — `/healthz` reports the hub fleet size
+
+`fleet: { slots: n }`, from `NodePool.feedHealth()`. The requesting agent could not determine the
+fleet size (it saw 2 sources; the owner believed 7) and this lane's speedup is proportional to it.
+Additive only — the blue-green cut-over reads `curl` exit status, never the body.
+
+### Known: a slow node makes a fan-out SLOWER, not faster
+
+Measured: one node at 16-way is 1,889 ms; both seeds round-robined at 16-way is 2,874 ms — **38%
+slower**, because `pickReadPair()` assigns by rotation position rather than by which node is free,
+so the batch waits on the slower node's share. The premise that "the difference gets bigger as more
+nodes are added" holds only for comparable nodes. Backlogged: pick by observed latency.
+
 ## [3.3.19] — 2026-12-27
 
 ### Fixed — a stuck fleet reported 0% utilisation

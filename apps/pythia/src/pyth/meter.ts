@@ -2,6 +2,7 @@ import type { Context, Next } from "hono";
 import { CLASS_BASE, pondus } from "./pondus.js";
 import type { PythLedger } from "./ledger.js";
 import { OPERATIONAL_PATH } from "../stats/middleware.js";
+import { SIMULATE_PATH } from "../stats/operational.js";
 import type { ReadConsumerResolver } from "../stats/consumerResolver.js";
 import { effectiveKey } from "../connectors/auth/effectiveKey.js";
 
@@ -89,6 +90,32 @@ export interface TxTrackerLike {
   track(entries: Array<{ requestKey: string; gasLimit: number; consumer?: string }>): void;
 }
 
+/** One SERVED command of a batched local simulation: the hub slot that answered it and
+ * the two pondus inputs it produced. The `/{chain}/simulate-batch` route collects one of
+ * these PER COMMAND (a command that never reached a node contributes none) and stashes
+ * the array on the context as `simulatedSlots` — the single `servedSlotId` var cannot
+ * express a 220-command fan-out (see `docs/work/batched-local-simulation/design.md`). */
+export interface SimulatedSlot {
+  /** Whether the node answered 2xx. `SlotUsageRow.ok` is the COUNT OF
+   * SUCCESSFUL READS reported to the hub, so booking a node 4xx/5xx as ok
+   * flattens the one signal that would reveal a sick slot. */
+  ok?: boolean;
+  slotId: string;
+  gasUsed: number;
+  responseBytes: number;
+}
+
+/** Read the route's per-command attribution off the context.
+ *
+ * Deliberately UNTYPED: the `ContextVariableMap` augmentation for `simulatedSlots` is
+ * owned by `routes/simulateBatch.ts`, and re-declaring the same key here would be a
+ * build error the moment the two spellings diverged. Absent or non-array (e.g. a batch
+ * where no command reached a node) → no entries, never a throw. */
+function simulatedSlots(c: Context): SimulatedSlot[] {
+  const raw = (c as unknown as { get(key: string): unknown }).get("simulatedSlots");
+  return Array.isArray(raw) ? (raw as SimulatedSlot[]) : [];
+}
+
 /** The per-slot windowed meter + the slot→operator lookup (see stats/slotUsage.ts,
  * pool/nodePool.ts). `operatorForSlot` returns the operator, `null` (unearning
  * hub slot), or `undefined` (not a hub slot — an Upload-Pool/seed node, skipped). */
@@ -108,6 +135,10 @@ export interface SlotMeter {
  *  - **send** → a relay of N txs: HTTP 2xx = accepted (transactions + reserved
  *    gas); HTTP 502 = relay-rejected (failed-transactions + wasted gas). A
  *    400/413/503 is not a relay attempt and is skipped.
+ *  - **simulate-batch** (HTTP <400) → N Petitions + N per-slot usages, ONE per served
+ *    command, each weighed exactly as the equivalent single read. Its own branch, ahead
+ *    of `send`: nothing is submitted here, so a `cmds`-shaped body must never be booked
+ *    as a relay.
  * It reads only response gas/bytes and the caller's own `gasLimit` — it never
  * signs, holds keys, or broadcasts. Metering is best-effort: any failure inside
  * is swallowed so it can never affect the response.
@@ -120,16 +151,59 @@ export function pythMeterMiddleware(
 ) {
   return async (c: Context, next: Next): Promise<void> => {
     const match = OPERATIONAL.exec(c.req.path);
-    if (match === null) {
+    // The batched-local-simulation lane books N usages per request, so it is metered in
+    // its own branch below — never folded into OPERATIONAL_PATH, whose consumers all
+    // assume a single-command response (see `stats/operational.ts`).
+    const isSimulate = match === null && SIMULATE_PATH.test(c.req.path);
+    if (match === null && !isSimulate) {
       await next();
       return;
     }
-    const endpoint = match[2];
+    const endpoint = match === null ? null : match[2];
 
     await next();
 
     try {
       const status = c.res.status;
+
+      // ── batched local simulation ─────────────────────────────────────────────────
+      // MUST be handled before the send fall-through: the send branch reads `cmds` off
+      // the request body, and a simulate body carries exactly that shape — mis-booking
+      // it would credit transactions + reserved gas for commands never submitted.
+      if (isSimulate) {
+        if (status >= 400) return; // not served (413 over the cap, 400 malformed, …)
+        // Consumer resolution is ONCE per request; the attribution below is per command.
+        const { consumer, keyed } = resolveConsumer(effectiveKey(c));
+        for (const entry of simulatedSlots(c)) {
+          // Each simulated command weighs exactly what the same command would weigh as a
+          // single `/{chain}/read` — same classBase, its own node gas + response bytes.
+          const pondusVal = pondus({
+            classBase: CLASS_BASE.read,
+            gasUsed: entry.gasUsed,
+            responseBytes: entry.responseBytes,
+          });
+          // Fleet ledger — every served command, keyed or anonymous (observation).
+          ledger.recordRead(pondusVal, consumer);
+          // Per-slot usage (the money path), once per command. operatorForSlot is
+          // undefined for a non-hub id (Upload-Pool/seed): never earns, never reported —
+          // the single-read rule, applied N times. Only KEYED pondus earns.
+          if (slot) {
+            const operator = slot.operatorForSlot(entry.slotId);
+            if (operator !== undefined) {
+              // `entry.ok !== false` so an older/absent flag degrades to the
+              // previous behaviour rather than silently zeroing every slot.
+              slot.usage.record(
+                entry.slotId,
+                operator,
+                keyed,
+                entry.ok !== false,
+                keyed ? pondusVal : 0,
+              );
+            }
+          }
+        }
+        return;
+      }
 
       if (endpoint === "read" || endpoint === "poll") {
         if (status >= 400) return; // not served

@@ -171,3 +171,110 @@ describe("GET /healthz — pool-aware", () => {
     }
   });
 });
+
+describe("GET /healthz — hub fleet slot count", () => {
+  const poolWith = (slots: number) => ({
+    pickReadPair: () => null,
+    feedHealth: () => ({ slots }),
+  });
+
+  it("surfaces the live slot count a pool reports (7 slots → fleet.slots 7)", async () => {
+    // The consumer of the batched /local lane could not tell how many nodes are
+    // live (it saw 2 sources, the owner believed 7). Without this, fleet size is
+    // unobservable and the lane's speedup is unverifiable.
+    const app = new Hono();
+    registerHealthz(app, { resolve: async () => GREEN, pool: poolWith(7) });
+    const body = (await (await app.request("/healthz")).json()) as { fleet: { slots: number } };
+    expect(body.fleet.slots).toBe(7);
+  });
+
+  it("reports fleet.slots 0 (present, numeric) when the pool reports no slots", async () => {
+    // "none" must be readable as a number, never as an absent key — a machine
+    // consumer must not have to distinguish "absent" from "zero".
+    const app = new Hono();
+    registerHealthz(app, { resolve: async () => GREEN, pool: poolWith(0) });
+    const body = (await (await app.request("/healthz")).json()) as { fleet: { slots: number } };
+    expect(body.fleet.slots).toBe(0);
+    expect(typeof body.fleet.slots).toBe("number");
+  });
+
+  it("reports fleet.slots 0 when no pool is wired at all", async () => {
+    const app = new Hono();
+    registerHealthz(app, { resolve: async () => GREEN });
+    const body = (await (await app.request("/healthz")).json()) as { fleet: { slots: number } };
+    expect(body.fleet.slots).toBe(0);
+  });
+
+  it("reports fleet.slots 0 when the wired pool exposes no feedHealth (older stub shape)", async () => {
+    const app = new Hono();
+    registerHealthz(app, {
+      resolve: async () => GREEN,
+      pool: {
+        pickReadPair: () => ({
+          primary: { id: "hub-x", url: "https://hub-x.example" },
+          fallback: { id: "up-y", url: "https://up-y.example" },
+        }),
+      },
+    });
+    const body = (await (await app.request("/healthz")).json()) as { fleet: { slots: number } };
+    expect(body.fleet.slots).toBe(0);
+  });
+
+  it("does NOT let the slot count move health status — 0 slots with a reachable pair stays exactly as it is today", async () => {
+    // /healthz is the blue-green cut-over gate (deploy/host/pythia-deploy.sh
+    // health-checks it). If fleet size ever fed into status or routing, an empty
+    // hub feed would block a deploy. Pin that it cannot.
+    const withoutPool = new Hono();
+    registerHealthz(withoutPool, { resolve: async () => GREEN });
+    const bare = await withoutPool.request("/healthz");
+    const bareBody = (await bare.json()) as Record<string, unknown>;
+
+    const empty = new Hono();
+    registerHealthz(empty, { resolve: async () => GREEN, pool: poolWith(0) });
+    const emptyRes = await empty.request("/healthz");
+    const emptyBody = (await emptyRes.json()) as Record<string, unknown>;
+
+    expect(emptyRes.status).toBe(bare.status);
+    expect(emptyBody).toEqual(bareBody);
+
+    // …and a full fleet does not paper over a RED backing either.
+    const red = new Hono();
+    registerHealthz(red, { resolve: async () => RED, pool: poolWith(7) });
+    const redRes = await red.request("/healthz");
+    const redBody = (await redRes.json()) as { service: string; routing: string };
+    expect(redRes.status).toBe(200);
+    expect(redBody.service).toBe("ok");
+    expect(redBody.routing).toBe("unreachable");
+  });
+
+  it("keeps the pre-existing response contract intact — same keys, same types, HTTP 200 (deploy cut-over gate)", async () => {
+    // An uptime probe and the blue-green deploy parse this body. The slot count
+    // is purely additive: no pre-existing field may change name, type or meaning.
+    const app = new Hono();
+    registerHealthz(app, {
+      resolve: async () => AMBER,
+      pool: poolWith(7),
+      capabilities: () => ({
+        khronotonTick: true,
+        activationPipeline: true,
+        selfConnectorLinked: true,
+        verifiersRegistered: 2,
+      }),
+    });
+    const res = await app.request("/healthz");
+    const body = (await res.json()) as Record<string, unknown>;
+
+    expect(res.status).toBe(200);
+    expect(body.service).toBe("ok");
+    expect(typeof body.version).toBe("string");
+    expect(body.active).toEqual(AMBER.active);
+    expect(body.routing).toBe("fallback");
+    expect(body.sources).toEqual(AMBER.sources);
+    expect(body.pactSurface).toBeTypeOf("object");
+    expect(body.automaton).toMatchObject({ live: true, verifiersRegistered: 2 });
+    // The ONLY new top-level key is `fleet`.
+    expect(new Set(Object.keys(body))).toEqual(
+      new Set(["service", "version", "active", "routing", "sources", "pactSurface", "automaton", "fleet"]),
+    );
+  });
+});

@@ -108,3 +108,28 @@
   implying a node is still trying. (context: surfaced when the operator asked whether unmineable
   transactions were clogging the mempool — the honest answer needed three code reads; revisit when:
   touching MempoolObserver, or the first time someone has to ask this question again)
+- 2026-12-27 **round-robin across a HETEROGENEOUS fleet makes a fan-out as slow as its slowest
+  node's share.** Measured on the batched-local-simulation lane, 220 real /local commands:
+  one node (node1, 41ms median) at 16-way = **2041 ms**; both seeds round-robined at 16-way =
+  **2821 ms** — adding a node made it 38% SLOWER, because node2 medians 63ms and `pickReadPair()`
+  assigns by rotation position, not by which node is free. A worker that finishes early is still
+  handed the slow node if the counter says so. This directly contradicts the premise in
+  `docs/HANDOFF-ouronetui-batched-local-simulation.md` §8 ("the difference gets bigger as more
+  nodes are added") — true only for comparable nodes. Fix: pick by availability/observed latency
+  rather than by rotation index (an EWMA per slot, or simply let a free worker take the fastest
+  idle node). Lives in `NodePool.pickReadPair()`, which every read shares, so it is not a
+  simulate-batch-only change. (context: measured during the batched-simulation build; revisit
+  when: the hub fleet grows past a handful of slots, or a consumer reports a fan-out slower than
+  a single node)
+- 2026-12-27 `simulate-batch`'s concurrency bound is PER REQUEST, with no global budget — K
+  concurrent batches from one key put 16K dials on the hub fleet, each with a 10s dial timeout.
+  The handoff's own measurement is that a node "largely serialises /local", so a single keyed
+  caller can saturate the fleet's /local capacity and degrade every read for every consumer,
+  including Pythia's own site and `/healthz`'s ping. The design scoped rate limiting out, which is
+  a fair call, but the defect is narrower than "no rate limiter": the per-request bound was
+  documented and tested as if it were THE bound (now corrected in design.md). Fix: a module-level
+  in-flight budget shared across requests, sized off `feedHealth().slots` (e.g. 4x slots), with a
+  503 `pythia_simulate_busy` when exhausted, plus a test issuing two concurrent batches and
+  asserting the observed global peak. (context: security review of batched-local-simulation;
+  revisit when: a second consumer adopts the lane, or alongside the per-IP budget already
+  backlogged for the mempool key lookup)

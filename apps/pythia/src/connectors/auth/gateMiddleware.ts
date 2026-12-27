@@ -1,10 +1,12 @@
 import type { Context, Next } from "hono";
-import { OPERATIONAL_PATH, RELAY_WRITE_PATH } from "../../stats/operational.js";
+import { OPERATIONAL_PATH, RELAY_WRITE_PATH, SIMULATE_PATH } from "../../stats/operational.js";
 import type { ReadConsumerResolver } from "../../stats/consumerResolver.js";
 import { effectiveKey } from "./effectiveKey.js";
 
 /**
- * Hono middleware that gates the operational `/{chain}/{send|poll}` routes
+ * Hono middleware that gates the operational `/{chain}/{send|poll}` routes, the
+ * fleet-broadcast write lanes (`/{chain}/broadcast`, `/{chain}/batch…`) and the
+ * batched-local-simulation lane (`/{chain}/simulate-batch`)
  * (see `docs/work/read-gate-self-key/design.md` + `docs/work/public-dirty-read/`): the
  * WRITE/relay lane is served only if the request resolves to a recognized consumer — a
  * real ephemeral/permanent/env key, or Pythia's own self secret (injected server-side for
@@ -14,7 +16,13 @@ import { effectiveKey } from "./effectiveKey.js";
  * `/local` dirty read (free, no gas, no state change) that any agent/explorer may use to
  * query chain + table data without a connector key. It is still metered (a keyless read →
  * the `"direct"`/"public" bucket, counted, never earning), just never GATED. Only `send`
- * (the metered, earning broadcast) and its `poll` status require a key.
+ * (the metered, earning broadcast), its `poll` status, the relay-write lanes and
+ * `simulate-batch` require a key.
+ *
+ * `simulate-batch` is a /local lane too, yet it IS gated: `read` is ONE node round trip,
+ * while one simulate-batch request fans out to up to `MAX_SIMULATE_CMDS` of them against operator-run
+ * hardware with no rate limiter in front — see `SIMULATE_PATH` in
+ * `stats/operational.ts` and `docs/work/batched-local-simulation/design.md` decision 1.
  *
  * Rejection rule (send/poll): resolve the request's EFFECTIVE key through the shared
  * consumer resolver; if it lands in the `"direct"` bucket (no key, or a key that matched
@@ -29,7 +37,11 @@ export function connectorGateMiddleware(resolveConsumer: ReadConsumerResolver) {
     // same relay privilege as `send`, so they gate the same way. They live in their own
     // regex rather than in OPERATIONAL_PATH — see `stats/operational.ts` for why.
     const isRelayWrite = match === null && RELAY_WRITE_PATH.test(c.req.path);
-    if (match === null && !isRelayWrite) {
+    // The batched-local-simulation lane amplifies one request into up to 200 node round
+    // trips, so it gates identically to `send` despite being a /local lane. Its own
+    // regex, for the same reason — see `stats/operational.ts`.
+    const isSimulate = match === null && !isRelayWrite && SIMULATE_PATH.test(c.req.path);
+    if (match === null && !isRelayWrite && !isSimulate) {
       await next();
       return;
     }

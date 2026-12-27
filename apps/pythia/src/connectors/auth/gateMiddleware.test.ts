@@ -52,6 +52,9 @@ function appWith(resolve: ReadConsumerResolver, selfSecret: string | null = null
   app.post("/stoachain/batch/:id/append", (c) => c.json({ ok: true }));
   app.post("/stoachain/batch/:id/finalize", (c) => c.json({ ok: true }));
   app.get("/stoachain/batch/:id", (c) => c.json({ ok: true }));
+  // The batched-local-simulation lane — one request fans out to up to 200 node
+  // round trips, so it gates like the relay-write lanes (see design decision 1).
+  app.post("/stoachain/simulate-batch", (c) => c.json({ ok: true }));
   return app;
 }
 
@@ -206,6 +209,75 @@ describe("connectorGateMiddleware (read keyless, send/poll gated)", () => {
       });
     }
 
+    // `/stoachain/simulate-batch` takes up to 200 pre-built `/local` envelopes and fans
+    // them across the node pool, so ONE unauthenticated request becomes up to 200
+    // concurrent round trips against operator-run hardware — and Pythia has no rate
+    // limiter. The handoff asked for it "keyless, exactly as today"; keyless in Pythia
+    // means she holds no SIGNING KEYS, never that a lane is unauthenticated
+    // (`docs/SPEC-pythia-transaction-intake.md` §10). It gates exactly like `send`.
+    describe("the batched-local-simulation lane is gated like send", () => {
+      it("REJECTS POST /stoachain/simulate-batch with NO key", async () => {
+        const app = appWith(resolverFor(new EphemeralKeyStore(), freshConnectorStore()));
+        const res = await app.request("/stoachain/simulate-batch", { method: "POST" });
+        expect(res.status).toBe(401);
+        expect(await res.json()).toEqual({ error: "a valid connector API key is required" });
+      });
+
+      it("returns the self-heal error for /stoachain/simulate-batch with an unknown key", async () => {
+        // Byte-identical to the relay-write lanes: the client SDK matches this exact
+        // string to invalidate + re-mint + retry once (transport.ts INVALID_KEY_ERROR).
+        const app = appWith(resolverFor(new EphemeralKeyStore(), freshConnectorStore()));
+        const res = await app.request("/stoachain/simulate-batch", {
+          method: "POST",
+          headers: { "x-pythia-key": "pk_eph_unknown-or-expired" },
+        });
+        expect(res.status).toBe(401);
+        expect(await res.json()).toEqual({ error: "invalid or expired connector key" });
+      });
+
+      it("SERVES /stoachain/simulate-batch with a recognized connector key", async () => {
+        // Over-gating would be an outage for OuronetUI, which already holds a key.
+        const conn = freshConnectorStore();
+        const { apiKey } = conn.add({ name: "OuronetUI", url: "https://example.com", isPublic: false });
+        const app = appWith(resolverFor(new EphemeralKeyStore(), conn));
+        const res = await app.request("/stoachain/simulate-batch", {
+          method: "POST",
+          headers: { "x-pythia-key": apiKey },
+        });
+        expect(res.status).toBe(200);
+      });
+
+      it("never reaches the handler when the simulate key is unresolvable", async () => {
+        // The amplifier must be stopped BEFORE the fan-out runs, not after.
+        let handlerCalled = false;
+        const app = new Hono();
+        app.use("*", connectorGateMiddleware(resolverFor(new EphemeralKeyStore(), freshConnectorStore())));
+        app.post("/stoachain/simulate-batch", (c) => {
+          handlerCalled = true;
+          return c.json({ ok: true });
+        });
+        const res = await app.request("/stoachain/simulate-batch", {
+          method: "POST",
+          headers: { "x-pythia-key": "pk_nope" },
+        });
+        expect(res.status).toBe(401);
+        expect(handlerCalled).toBe(false);
+      });
+
+      it("leaves the keyless dirty read un-gated alongside the new simulate branch", async () => {
+        // The new branch must not capture `/{chain}/read`: that is the public utility
+        // any explorer may call without a key, and capturing it would 401 every
+        // anonymous visitor of Pythia's own site.
+        const app = appWith(resolverFor(new EphemeralKeyStore(), freshConnectorStore()));
+        const read = await app.request("/stoachain/read", { method: "POST" }); // NO key
+        expect(read.status).toBe(200);
+        expect(await read.json()).toEqual({ ok: true });
+        // ...while the simulate lane on the SAME app, same absent key, is rejected.
+        const sim = await app.request("/stoachain/simulate-batch", { method: "POST" });
+        expect(sim.status).toBe(401);
+      });
+    });
+
     // Over-gating is its own outage: if this regex caught the public site or the
     // keyless `/api/*` surfaces, Pythia's own pages would start 401-ing for anonymous
     // visitors. These paths must stay untouched.
@@ -215,6 +287,7 @@ describe("connectorGateMiddleware (read keyless, send/poll gated)", () => {
       "/api/pools",
       "/stoachain/read",
       "/stoachain/batchfoo",
+      "/stoachain/simulate-batchfoo",
       "/connectors",
     ];
     for (const path of MUST_NOT_GATE) {

@@ -29,8 +29,13 @@ export interface HealthzDeps {
   /** The live read pool. When present, /healthz checks the nodes ACTUALLY serving
    * reads (a rotating hub pair, or the Upload Pool) instead of only the config
    * seed pair — so the routing tri-state can't contradict the real read path. It
-   * falls back to the seed pair when the pool has no nodes to offer. */
-  pool?: { pickReadPair(): { primary: DialNode; fallback: DialNode } | null };
+   * falls back to the seed pair when the pool has no nodes to offer. `feedHealth`
+   * is OPTIONAL on this dep: /healthz only wants the slot count from it, and older
+   * call sites (tests) wire a bare `{ pickReadPair }` stub. */
+  pool?: {
+    pickReadPair(): { primary: DialNode; fallback: DialNode } | null;
+    feedHealth?(): { slots: number };
+  };
   /** Read the automaton capability flags at request time. Omitted → the `automaton`
    * block is absent from the response (pre-liveness shape). Supplied by the
    * composition root, which alone may read the automaton core. */
@@ -46,7 +51,8 @@ function seedResolve(): Promise<HealthSnapshot> {
 
 /**
  * Register `GET /healthz`. Returns service liveness + the derived active-routing
- * tri-state + each source's individual reachability. Always HTTP 200 while the
+ * tri-state + each source's individual reachability + the live hub-slot count.
+ * Always HTTP 200 while the
  * service answers — source health lives in the body, not the status — and never
  * fails over or throws the pool-exhausted error.
  */
@@ -87,6 +93,16 @@ export function registerHealthz(app: Hono, deps: HealthzDeps = {}): void {
         // Which contract surface this build composes, and whether every Pact name it
         // calls was verified against the deployed module at boot.
         pactSurface: pactSurface(),
+        // How many hub slots are live RIGHT NOW. Nested under `fleet` rather than a
+        // flat `hubSlots` so later fleet facts (upload-pool size, feed error) extend
+        // this one object instead of multiplying top-level keys; `sources` above
+        // describes only the read pair, which is why the fleet size was invisible.
+        // ALWAYS a number, 0 when no pool is wired or it exposes no feedHealth — a
+        // machine consumer must never have to tell "absent" apart from "none". Purely
+        // additive and deliberately NOT an input to `service`/`routing`/HTTP status:
+        // /healthz is the blue-green cut-over gate, so an empty feed must not block a
+        // deploy.
+        fleet: { slots: deps.pool?.feedHealth?.().slots ?? 0 },
         ...(automaton ? { automaton } : {}),
       },
       200,

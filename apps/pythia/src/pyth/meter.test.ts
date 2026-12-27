@@ -9,6 +9,7 @@ import {
   pythMeterMiddleware,
   gasFromLocalResponse,
   reservedGasForCmds,
+  type SimulatedSlot,
 } from "./meter.js";
 import { pondus, CLASS_BASE } from "./pondus.js";
 
@@ -360,5 +361,179 @@ describe("pythMeterMiddleware", () => {
     app.get("/healthz", (c) => c.json({ ok: true }));
     await app.request("/healthz", { headers: { "x-pythia-key": "K" } });
     expect(l.total().petitions).toBe(0);
+  });
+});
+
+/** Stash the simulate-batch route's per-command attribution on the context. The
+ * `ContextVariableMap` augmentation for `simulatedSlots` is owned by
+ * `routes/simulateBatch.ts`; the meter reads the var untyped on purpose (see
+ * `simulatedSlots()` in meter.ts), so the test writes it the same way rather than
+ * importing the route module. */
+function setSimulatedSlots(c: Context, slots: SimulatedSlot[]): void {
+  (c as unknown as { set(key: string, value: unknown): void }).set("simulatedSlots", slots);
+}
+
+/** A read's pondus for one simulated command — the SAME weight a single
+ * `/{chain}/read` of that command would have earned. */
+const simPondus = (s: SimulatedSlot) =>
+  pondus({ classBase: CLASS_BASE.read, gasUsed: s.gasUsed, responseBytes: s.responseBytes });
+
+// One `/{chain}/simulate-batch` request is up to 200 node round trips, so it must book
+// up to 200 slot usages — the single `servedSlotId` mechanism cannot express that. These
+// cover design §"Per-slot attribution" / acceptance 5.
+describe("pythMeterMiddleware — batched local simulation (per-command attribution)", () => {
+  const THREE: SimulatedSlot[] = [
+    { slotId: "s1", gasUsed: 400, responseBytes: 1024 },
+    { slotId: "s2", gasUsed: 900, responseBytes: 2048 },
+    { slotId: "s3", gasUsed: 1600, responseBytes: 512 },
+  ];
+
+  function simulateApp(
+    l: PythLedger,
+    slots: SimulatedSlot[],
+    slot?: { usage: { record: (...a: unknown[]) => void }; operatorForSlot: (id: string) => string | null | undefined },
+    status = 200,
+  ) {
+    const app = new Hono();
+    app.use("*", pythMeterMiddleware(l, resolve, undefined, slot));
+    app.post("/stoachain/simulate-batch", (c) => {
+      setSimulatedSlots(c, slots);
+      return c.json({ results: [] }, status as 200);
+    });
+    return app;
+  }
+
+  it("books ONE ledger read and ONE slot usage PER SERVED COMMAND — 3 entries → 3 + 3, not 1", async () => {
+    // The whole point of the lane: a 220-command batch that booked a single usage would
+    // pay operators for 1 round trip out of 220 they actually served.
+    const l = ledger();
+    const recorded: unknown[][] = [];
+    const slot = {
+      usage: { record: (...a: unknown[]) => recorded.push(a) },
+      operatorForSlot: (id: string) => `k:op-${id}`,
+    };
+    const app = simulateApp(l, THREE, slot);
+    const res = await app.request("/stoachain/simulate-batch", {
+      method: "POST",
+      headers: { "x-pythia-key": "K" },
+      body: "{}",
+    });
+    expect(res.status).toBe(200);
+
+    expect(l.total().petitions).toBe(3);
+    expect(l.total().pondus).toBeCloseTo(THREE.reduce((a, s) => a + simPondus(s), 0), 3);
+    // Per-consumer attribution resolves ONCE per request but credits every command.
+    expect(l.byConsumer().acme.petitions).toBe(3);
+
+    expect(recorded).toHaveLength(3);
+    // The three DISTINCT slot ids, in order — not the first one booked three times.
+    expect(recorded.map((r) => r[0])).toEqual(["s1", "s2", "s3"]);
+    expect(recorded.map((r) => r[1])).toEqual(["k:op-s1", "k:op-s2", "k:op-s3"]);
+    // Each command earns ITS OWN pondus, computed from ITS OWN gas + bytes.
+    expect(recorded.map((r) => r[4])).toEqual(THREE.map(simPondus));
+  });
+
+  it("records a simulated command on a NON-HUB slot in the ledger but NOT in per-slot usage", async () => {
+    // Upload-Pool/seed nodes have no operator, so they never earn — the same rule a
+    // single read follows, now applied per command. Mixed batches must not drop the
+    // ledger entry for the non-hub command either.
+    const l = ledger();
+    const recorded: unknown[][] = [];
+    const slot = {
+      usage: { record: (...a: unknown[]) => recorded.push(a) },
+      operatorForSlot: (id: string) => (id === "upload-x" ? undefined : "k:op"),
+    };
+    const app = simulateApp(
+      l,
+      [
+        { slotId: "s1", gasUsed: 400, responseBytes: 1024 },
+        { slotId: "upload-x", gasUsed: 400, responseBytes: 1024 },
+      ],
+      slot,
+    );
+    await app.request("/stoachain/simulate-batch", {
+      method: "POST",
+      headers: { "x-pythia-key": "K" },
+      body: "{}",
+    });
+    expect(l.total().petitions).toBe(2); // both observed
+    expect(recorded).toHaveLength(1); // only the hub slot earns
+    expect(recorded[0][0]).toBe("s1");
+  });
+
+  it("records an ANONYMOUS simulation as keyed=false with ZERO earning pondus", async () => {
+    // Ungated this lane would have operators serving 220 reads per request and earning
+    // nothing; keyed/anon still differ exactly as they do for a single read.
+    const l = ledger();
+    const recorded: unknown[][] = [];
+    const slot = {
+      usage: { record: (...a: unknown[]) => recorded.push(a) },
+      operatorForSlot: () => "k:op",
+    };
+    const app = simulateApp(l, THREE, slot);
+    await app.request("/stoachain/simulate-batch", { method: "POST", body: "{}" }); // no key
+    expect(recorded).toHaveLength(3);
+    expect(recorded.map((r) => r[2])).toEqual([false, false, false]); // keyed
+    expect(recorded.map((r) => r[4])).toEqual([0, 0, 0]); // earning pondus — never mints
+    expect(l.byConsumer().direct.petitions).toBe(3); // ...but all three are observed
+  });
+
+  it("records a KEYED simulation with keyed=true and the command's real pondus", async () => {
+    const l = ledger();
+    const recorded: unknown[][] = [];
+    const slot = {
+      usage: { record: (...a: unknown[]) => recorded.push(a) },
+      operatorForSlot: () => "k:op",
+    };
+    const app = simulateApp(l, [THREE[0]], slot);
+    await app.request("/stoachain/simulate-batch", {
+      method: "POST",
+      headers: { "x-pythia-key": "K" },
+      body: "{}",
+    });
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0][2]).toBe(true); // keyed
+    expect(recorded[0][3]).toBe(true); // ok
+    expect(recorded[0][4]).toBe(simPondus(THREE[0]));
+    expect(recorded[0][4]).toBeGreaterThan(0);
+  });
+
+  it("records NOTHING for a rejected simulation (4xx) — nothing was served", async () => {
+    // A 413 over the 200-command cap or a 400 malformed body never reached a node; the
+    // read/poll rule (>=400 → skip) applies here too.
+    const l = ledger();
+    const recorded: unknown[][] = [];
+    const slot = {
+      usage: { record: (...a: unknown[]) => recorded.push(a) },
+      operatorForSlot: () => "k:op",
+    };
+    const app = simulateApp(l, THREE, slot, 413);
+    const res = await app.request("/stoachain/simulate-batch", {
+      method: "POST",
+      headers: { "x-pythia-key": "K" },
+      body: "{}",
+    });
+    expect(res.status).toBe(413);
+    expect(l.total().petitions).toBe(0);
+    expect(recorded).toHaveLength(0);
+  });
+
+  it("does NOT fall through to the send branch when the body carries a `cmds` array", async () => {
+    // Branch-ordering guard. The send branch reads `cmds` + `meta.gasLimit` straight off
+    // the request body, and a simulate body legitimately looks like one — mis-booking it
+    // would credit transactions + reserved gas for commands that were never submitted.
+    const l = ledger();
+    const app = simulateApp(l, [THREE[0]]);
+    const cmds = [{ cmd: JSON.stringify({ meta: { gasLimit: 1200 } }) }];
+    await app.request("/stoachain/simulate-batch", {
+      method: "POST",
+      headers: { "x-pythia-key": "K" },
+      body: JSON.stringify({ cmds }),
+    });
+    const t = l.total();
+    expect(t.transactions).toBe(0);
+    expect(t.gasReserved).toBe(0);
+    expect(t.failedTransactions).toBe(0);
+    expect(t.petitions).toBe(1); // metered as ONE simulated read, not a send
   });
 });

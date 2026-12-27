@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { registerHealthz } from "./routes/healthz.js";
 import { registerRead } from "./routes/read.js";
+import { registerSimulateBatch } from "./routes/simulateBatch.js";
 import { registerSend } from "./routes/send.js";
 import { registerBroadcast } from "./routes/broadcast.js";
 import { registerPoll } from "./routes/poll.js";
@@ -557,6 +558,13 @@ registerHealthz(app, {
   },
 });
 registerRead(app, { pool: nodePool });
+// Batched /local gas simulation, fanned across the hub fleet. Same read pool as
+// `registerRead` — `pickReadPair()` is called once PER COMMAND, so its existing
+// rotation spreads a batch across the fleet for free. GATED (`SIMULATE_PATH`),
+// unlike `/stoachain/read`: one request here becomes up to MAX_SIMULATE_CMDS
+// concurrent round trips against operator hardware, and per-slot usage only
+// EARNS on keyed traffic — ungated, operators would do the work for nothing.
+registerSimulateBatch(app, { pool: nodePool });
 registerSend(app, { store: txSenderStore });
 registerBroadcast(app, { txSenders: txSenderStore, pool: nodePool, placements: placementStore });
 registerBatch(app, { store: batchStore });
