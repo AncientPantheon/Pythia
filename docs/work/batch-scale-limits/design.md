@@ -76,11 +76,31 @@ A cap derived from average gas is still an average. A caller can sign 20,000 leg
 
 **So the load-bearing control is a feasibility check, not a count.** Pythia already computes
 and stores `expires_at` per item at append time (`expiryOf(cmd)` in `batchStore.append`). At
-`finalize` it therefore knows everything needed:
+`finalize` it therefore knows everything needed.
 
-    required_drain = item_count / CHAIN_ABSORPTION_LEGS_PER_SEC
-    deadline       = MIN(expires_at) across the batch
-    if now + required_drain > deadline  ->  refuse, with all four numbers named
+### The check must be global, not per batch
+
+First draft of this design made it per batch, and that version is decorative. A caller who
+hits `MAX_BATCH_ITEMS` will do the obvious thing — split into four concurrent batches of
+25,000 — and each one passes its own 14.2 h check while the aggregate is 100,000 legs draining
+in 56.7 h, past the ceiling. The control would be evaded by the exact workaround the cap
+pushes people toward.
+
+`BatchFiller` drains every batch from ONE shared queue (`allQueuedAcrossBatches` is global),
+so the backlog, not the batch, is the real queue. The projection must say so:
+
+    pending_elsewhere = items across ALL batches in state 'queued' OR 'placed',
+                        excluding the batch being finalized
+    projected         = pending_elsewhere + this_batch_item_count
+    required_drain    = projected / CHAIN_ABSORPTION_LEGS_PER_SEC
+    deadline          = MIN(expires_at) over this batch's items (non-NULL only)
+    if now + required_drain > deadline  ->  refuse, naming all five numbers
+
+`placed` counts as well as `queued`: a placed-but-unmined leg still occupies chain absorption
+capacity ahead of this batch, which is what the projection measures.
+
+The refusal must distinguish the two causes — this batch being too big, versus the queue ahead
+of it being too long — because they have different remedies.
 
 This refuses an undeliverable batch *at the moment of finalize*, before a single leg is
 offered, instead of discovering it hours later as a pile of expired legs. It holds for any
@@ -112,9 +132,12 @@ The reentrancy guard added in v3.3.18 already prevents a long tick from overlapp
 1. `append` refuses to take a batch past `MAX_BATCH_ITEMS`, counting items ALREADY appended,
    with a 413 naming the running total, the incoming count and the limit.
 2. The cap is enforced in `BatchStore.append` (the invariant), not only in the route.
-3. `finalize` refuses a batch whose projected drain exceeds its earliest leg expiry, naming
-   item count, required drain, the deadline and the shortfall. The batch is NOT marked
-   finalized, so the caller can still remediate.
+3. `finalize` refuses a batch whose projected drain exceeds its earliest leg expiry, where the
+   projection spans the WHOLE undelivered backlog ('queued' + 'placed' across all batches),
+   naming this batch's count, the backlog ahead of it, the projected total, the required drain
+   and the deadline/shortfall. The batch is NOT marked finalized, so the caller can remediate.
+9. Two batches that each pass in isolation are refused when finalized back-to-back with the
+   first still undelivered — the concurrent-batch evasion is closed.
 4. A batch with no parseable expiry on any item is NOT refused by (3) — an absent TTL is
    already a separate known defect and must not be silently converted into a finalize failure.
 5. A tick places at most `MAX_PLACEMENTS_PER_TICK` items and reads at most that many rows,
