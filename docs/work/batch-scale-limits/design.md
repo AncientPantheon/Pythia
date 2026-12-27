@@ -127,6 +127,35 @@ takes 50 ticks (~12 min) against a 14 h drain: irrelevant.
 
 The reentrancy guard added in v3.3.18 already prevents a long tick from overlapping the next.
 
+## Delivery begins at APPEND, not at finalize — so the check must run on both
+
+`QUEUED_ACROSS_BATCHES_SQL` selects `batch_items.state = 'queued'` across all batches with
+**no `finalized` filter**. The filler therefore starts placing legs from the first append
+onward, long before `finalize` is called.
+
+Two consequences, and the original design documented neither — it defines finalize only as
+"that's everything, N items total", a completeness declaration, so early delivery is an
+unstated side effect rather than a decision.
+
+**It makes the global projection correct.** Legs in an unfinalized batch really are drained by
+the shared filler, so they genuinely consume absorption capacity ahead of anyone else. Counting
+them is right.
+
+**It makes a finalize-only check advisory rather than preventive.** By the time finalize runs,
+up to `MAX_BATCH_ITEMS` legs are already queued and being placed. Refusing to mark the batch
+finalized does not stop any of that; the control announces a problem it has already permitted.
+
+So the same projection runs on the APPEND path too. At append time the batch is incomplete, so
+this cannot detect infeasibility caused by the batch's eventual full size — that is genuinely
+unknowable and is not claimed. What it does catch, on the FIRST append rather than after
+twenty-five, is the case that bites at scale: the backlog ahead is already long enough that
+these legs cannot land in time. Refusing there means zero legs enter the system instead of
+25,000.
+
+Early delivery is kept, not removed. For an eviction it is desirable — legs reach the chain
+sooner — and making finalize a start signal would delay every batch for no benefit. It is now
+a documented decision rather than an accident.
+
 ## The presumed-lost threshold must also be derived
 
 `PLACEMENT_PRESUMED_LOST_MS = 30 * 60_000` is the last hardcoded constant on this path, and at
@@ -174,6 +203,9 @@ target has left the fleet) are unaffected — a stranded leg has nothing to do w
 7. Every new refusal reaches the `onRejected` sink added in v3.4.2.
 8. All limits are exported constants with their derivation in the docblock, so the next person
    can recompute rather than re-guess.
+11. `append` refuses, appending nothing, when the backlog ahead already makes the incoming
+    legs undeliverable — evaluated against the earliest expiry among stored AND incoming
+    items. The capacity refusal (413) takes precedence over this one (400).
 10. The presumed-lost threshold scales with the placed backlog: a leg piling-up for 45 min
     behind a 25,000-leg backlog is NOT requeued, the same leg behind a 10-leg backlog IS, and
     a leg past the derived threshold at large scale still is.
