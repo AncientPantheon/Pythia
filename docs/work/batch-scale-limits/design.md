@@ -1,0 +1,126 @@
+# Batch delivery at scale — derived limits, not arbitrary caps
+
+Status: design · 2026-12-27 · supersedes the ad-hoc caps added in v3.4.2/3.4.3
+
+## The problem with what we have
+
+Three releases in a row raised a number after something broke:
+
+- v3.4.2 raised the append body cap 1 MiB → 8 MiB after a 498-leg chunk was refused 1,494 times.
+- v3.4.3 spread placement across the fleet after discovering a 10,000-leg fan landed entirely
+  on one node, exactly at chainweb's `maxNumPending`.
+
+Both fixes are correct. Neither answers "what is the largest batch this system can deliver?",
+so the next size up finds the next wall. This design replaces guessing with a derivation, and
+states the limit up front.
+
+## The physics, measured
+
+Two numbers bound everything, and neither is ours to change.
+
+**1. Chain 0 absorbs ~0.73 legs/sec at the hub's step-0 gas profile.**
+Derived from the hub's own instrumented evict (2026-12-23): 753 legs in ~30 min = 0.418 legs/sec
+at 57% block fullness, so 0.418 / 0.57 = 0.73 at 100%. Cross-checked against gas:
+2,000,000 block budget / 79,000 avg per leg = ~25 legs/block, and 25 / 0.73 = ~34s per block,
+consistent with chainweb's ~30s cadence.
+
+At the step-12 profile (119k avg gas) the same arithmetic gives **~0.49 legs/sec**. We design
+against the slower figure, because a planner may route either.
+
+**2. A signed command's TTL cannot exceed 172,800 seconds (48 h).**
+That is chainweb's admission ceiling. Critically, TTL lives INSIDE the signed payload: it is
+fixed at signing time and Pythia cannot extend, repair or renegotiate it. A leg that has not
+mined by `creationTime + ttl` is dead, permanently, and must be rebuilt and re-signed.
+
+## The consequence nobody had written down
+
+Drain time scales linearly with batch size while the TTL budget is a constant. They cross:
+
+| legs | drain @ 0.49/sec | vs the 48 h TTL ceiling |
+|---|---|---|
+| 1,000 | 34 min | 1.2 % |
+| 10,000 | 5.7 h | 12 % |
+| 25,000 | 14.2 h | 30 % |
+| 50,000 | 28.3 h | 59 % |
+| 85,000 | 48.2 h | **100 % — undeliverable** |
+| 100,000 | 56.7 h | **118 % — undeliverable** |
+
+**A 100,000-leg single batch cannot be delivered by any gateway.** The last legs expire before
+the chain can reach them. This is not a Pythia limit, a khronoton limit or a hub limit — it is
+arithmetic between the chain's absorption rate and its own TTL ceiling. Raising a body cap or
+adding concurrency cannot move it, because the bottleneck is block gas, not transport.
+
+So the honest answer to "make 100k work" is: **100k works as sequential waves, never as one
+batch** — and the reason is the thing that matters. TTL starts at SIGNING. If all 100k are
+signed up front, wave 4's legs have already burned 40 h of their 48 h budget before anyone
+offers them to a node. If each wave is signed when its turn comes, every wave gets a full
+budget. Waves are not a workaround for a cap; they are the only correct way to sign this much
+work.
+
+## The limit, derived
+
+    MAX_BATCH_ITEMS = 25,000
+
+25,000 legs drain in 14.2 h at the conservative 0.49 legs/sec — **30 % of the TTL ceiling,
+leaving a 3.4x margin** for congestion, a slow node, or a gas profile worse than measured.
+It is also comfortably under the fleet's aggregate mempool capacity (8 nodes x 10,000).
+
+Choosing the next power of ten (100,000) would be undeliverable; choosing 10,000 would reject
+work the chain can comfortably absorb. 25,000 is where a 3x+ safety margin against a hard,
+unrecoverable failure still leaves generous capacity.
+
+## But a static cap is not the real fix
+
+A cap derived from average gas is still an average. A caller can sign 20,000 legs with a
+1-hour TTL and be just as dead, while sitting well inside the cap.
+
+**So the load-bearing control is a feasibility check, not a count.** Pythia already computes
+and stores `expires_at` per item at append time (`expiryOf(cmd)` in `batchStore.append`). At
+`finalize` it therefore knows everything needed:
+
+    required_drain = item_count / CHAIN_ABSORPTION_LEGS_PER_SEC
+    deadline       = MIN(expires_at) across the batch
+    if now + required_drain > deadline  ->  refuse, with all four numbers named
+
+This refuses an undeliverable batch *at the moment of finalize*, before a single leg is
+offered, instead of discovering it hours later as a pile of expired legs. It holds for any
+batch size, any TTL, and any future change to the caps. It is the permanent fix; the count cap
+is a cheap early guard in front of it.
+
+Finalize is the right place: it is the first moment the batch is complete, so it is the first
+moment the true count is known.
+
+## Bounding per-tick work, independent of backlog size
+
+Today a tick reads `min(totalHeadroom, queued)` rows — with an 8-node fleet that is up to
+80,000 rows, each carrying a ~4.2 KB signed command, JSON-parsed. It then dials them
+SEQUENTIALLY, one HTTP request per leg. At 25,000 legs that is a single tick holding ~105 MB
+and running for ~17 minutes.
+
+    MAX_PLACEMENTS_PER_TICK = 500
+
+Derivation: the job of placement is to keep the mempool stocked FASTER than the chain drains
+it, not to empty the queue instantly. The chain consumes ~0.73 legs/sec = ~11 legs per 15 s
+tick. 500 per tick is ~33 legs/sec — a 45x margin over the drain rate — while bounding a tick
+to ~20 s of dialling and ~2 MB of parsed rows **at any backlog size**. Stocking a full 25,000
+takes 50 ticks (~12 min) against a 14 h drain: irrelevant.
+
+The reentrancy guard added in v3.3.18 already prevents a long tick from overlapping the next.
+
+## Acceptance criteria
+
+1. `append` refuses to take a batch past `MAX_BATCH_ITEMS`, counting items ALREADY appended,
+   with a 413 naming the running total, the incoming count and the limit.
+2. The cap is enforced in `BatchStore.append` (the invariant), not only in the route.
+3. `finalize` refuses a batch whose projected drain exceeds its earliest leg expiry, naming
+   item count, required drain, the deadline and the shortfall. The batch is NOT marked
+   finalized, so the caller can still remediate.
+4. A batch with no parseable expiry on any item is NOT refused by (3) — an absent TTL is
+   already a separate known defect and must not be silently converted into a finalize failure.
+5. A tick places at most `MAX_PLACEMENTS_PER_TICK` items and reads at most that many rows,
+   regardless of backlog or fleet headroom.
+6. Per-tick bounding does not change placement distribution (v3.4.3) or the strike rule
+   (v3.4.1); a multi-tick backlog still drains completely across successive ticks.
+7. Every new refusal reaches the `onRejected` sink added in v3.4.2.
+8. All limits are exported constants with their derivation in the docblock, so the next person
+   can recompute rather than re-guess.
