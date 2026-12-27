@@ -213,11 +213,140 @@ describe("batch ingestion routes", () => {
     const createRes = await post(app, "/stoachain/batch", {});
     const { batchId } = (await createRes.json()) as { batchId: string };
 
-    const huge = "x".repeat(2 * 1024 * 1024);
+    // 10 MiB: over MAX_BATCH_BODY_BYTES (8 MiB). Was 2 MiB when the ceiling was
+    // the 1 MiB relay cap; the ceiling moved, so the fixture must too, or this
+    // test silently stops testing anything.
+    const huge = "x".repeat(10 * 1024 * 1024);
     const res = await post(app, `/stoachain/batch/${batchId}/append`, {
       cmds: [{ cmd: huge }],
     });
 
     expect(res.status).toBe(413);
+  });
+});
+
+/**
+ * Regression suite for the 2026-12-27 evict stall.
+ *
+ * A 498-leg custody batch was rejected 1,494 times (498 legs x 3 retries) with
+ * `413 {"error":"Request body too large"}` on append. The batch never accepted a
+ * single leg, so the mempool starved and the run hung for two hours with nothing
+ * in Pythia explaining why.
+ *
+ * Three distinct defects, one per group below:
+ *   1. the cap was MAX_RELAY_BODY_BYTES (1 MiB) — smaller than khronoton-core's
+ *      own default chunkSize of 1000 legs can ever serialise to;
+ *   2. the 413 named neither the limit nor the observed size, so the client
+ *      retried the identical oversized body instead of adapting;
+ *   3. nothing recorded the rejection, so 1,494 failures were invisible.
+ *
+ * REAL_LEG_BYTES is measured, not assumed: OuronetUI instrumented one
+ * {cmd,hash,sigs} envelope at 4,244 bytes. The original sizing bug was using a
+ * guessed ~450 B when that measurement was already in hand.
+ */
+const REAL_LEG_BYTES = 4244;
+const realLeg = (i: number) => ({
+  cmd: `{"idx":${i},"pad":"${"x".repeat(REAL_LEG_BYTES - 40)}"}`,
+});
+
+describe("batch append — capacity contract (2026-12-27 evict stall)", () => {
+  it("accepts khronoton-core's DEFAULT chunk of 1000 realistically-sized legs", async () => {
+    const store = new BatchStore({ filePath: path() });
+    const app = appWith(store);
+    const { batchId } = (await (
+      await post(app, "/stoachain/batch", { chainId: 0 })
+    ).json()) as { batchId: string };
+
+    const cmds = Array.from({ length: 1000 }, (_, i) => realLeg(i));
+    const bytes = Buffer.byteLength(JSON.stringify({ cmds }), "utf8");
+    // The body the library's own default produces: ~4.05 MiB, well over 1 MiB.
+    expect(bytes).toBeGreaterThan(4 * 1024 * 1024);
+
+    const res = await post(app, `/stoachain/batch/${batchId}/append`, { cmds });
+    expect(res.status).toBe(200);
+    expect((await res.json()) as { accepted: number }).toEqual({ accepted: 1000 });
+  });
+
+  it("accepts the hub's real 498-leg evict chunk that was rejected 1,494 times", async () => {
+    const store = new BatchStore({ filePath: path() });
+    const app = appWith(store);
+    const { batchId } = (await (
+      await post(app, "/stoachain/batch", { chainId: 0 })
+    ).json()) as { batchId: string };
+
+    const cmds = Array.from({ length: 498 }, (_, i) => realLeg(i));
+    const res = await post(app, `/stoachain/batch/${batchId}/append`, { cmds });
+    expect(res.status).toBe(200);
+    expect((await res.json()) as { accepted: number }).toEqual({ accepted: 498 });
+  });
+
+  it("rejects 1001 legs with a 413 that NAMES the count and the limit, so a client can adapt", async () => {
+    const store = new BatchStore({ filePath: path() });
+    const app = appWith(store);
+    const { batchId } = (await (
+      await post(app, "/stoachain/batch", { chainId: 0 })
+    ).json()) as { batchId: string };
+
+    const cmds = Array.from({ length: 1001 }, (_, i) => ({ cmd: `c-${i}` }));
+    const res = await post(app, `/stoachain/batch/${batchId}/append`, { cmds });
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as { code?: string; error: string };
+    // The whole point: the message must carry both numbers. A bare
+    // "Request body too large" is what made the hub retry the same body.
+    expect(body.error).toContain("1001");
+    expect(body.error).toContain("1000");
+    expect(body.code).toBe("pythia_validation");
+  });
+
+  it("names BOTH limits when the byte ceiling is what fired, not the count", async () => {
+    const store = new BatchStore({ filePath: path() });
+    const app = appWith(store);
+    const { batchId } = (await (
+      await post(app, "/stoachain/batch", { chainId: 0 })
+    ).json()) as { batchId: string };
+
+    // 200 legs of 64 KiB each = 12.5 MiB: under the 1000-leg count cap, over bytes.
+    const fat = { cmd: "y".repeat(64 * 1024) };
+    const cmds = Array.from({ length: 200 }, () => fat);
+    // Real clients (undici/fetch) always set content-length; Hono's test client
+    // does not, so set it explicitly to exercise the production message.
+    const payload = JSON.stringify({ cmds });
+    const res = await app.request(`/stoachain/batch/${batchId}/append`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-length": String(Buffer.byteLength(payload, "utf8")),
+      },
+      body: payload,
+    });
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as { code?: string; error: string };
+    // The leg COUNT is deliberately absent here: this guard fires before the body
+    // is buffered, so it cannot know it. What it MUST carry is the observed size,
+    // the ceiling, and what to do about it — enough to halve a chunk without
+    // guessing, which the old bare "Request body too large" was not.
+    expect(body.error).toContain("12.50 MiB");
+    expect(body.error).toContain("8.00 MiB");
+    expect(body.error).toContain("chunkSize");
+    expect(body.code).toBe("pythia_validation");
+  });
+
+  it("records every oversize rejection, so 1,494 of them can never again be invisible", async () => {
+    const store = new BatchStore({ filePath: path() });
+    const seen: string[] = [];
+    const app = new Hono();
+    registerBatch(app, { store, onRejected: (line) => seen.push(line) });
+
+    const { batchId } = (await (
+      await post(app, "/stoachain/batch", { chainId: 0 })
+    ).json()) as { batchId: string };
+
+    const cmds = Array.from({ length: 1001 }, (_, i) => ({ cmd: `c-${i}` }));
+    await post(app, `/stoachain/batch/${batchId}/append`, { cmds });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain("append");
+    expect(seen[0]).toContain("1001");
+    expect(seen[0]).toContain(batchId);
   });
 });

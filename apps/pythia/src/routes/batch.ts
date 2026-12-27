@@ -10,12 +10,67 @@ export interface BatchRouteDeps {
   /** Injected fetch. Defaults to the global. Unused today — reserved for
    * a future route on this surface that needs to dial a node directly. */
   fetchImpl?: FetchImpl;
+  /**
+   * Sink for REJECTED ingestion attempts. Defaults to `console.warn`.
+   *
+   * This exists because a rejection used to be completely silent: the metering
+   * middleware skips any `status >= 400`, nothing logged a 413, and no panel showed
+   * one. On 2026-12-27 that made 1,494 consecutive rejections invisible, and the
+   * operator saw only an empty batch and a starving mempool. A refusal to ingest is
+   * an operational event and must leave a trace.
+   */
+  onRejected?: (line: string) => void;
 }
 
-const sizeGuard = bodyLimit({
-  maxSize: MAX_RELAY_BODY_BYTES,
-  onError: (c: Context) => c.json({ error: "Request body too large" }, 413),
-});
+/**
+ * Maximum legs in ONE `append` chunk.
+ *
+ * Deliberately equal to khronoton-core's default `chunkSize` (1000). A server cap
+ * BELOW the client library's default means the library's out-of-the-box behaviour
+ * is unusable — which is exactly what happened on 2026-12-27: the hub sent a
+ * 498-leg chunk, Pythia rejected it 1,494 times with a bare "Request body too
+ * large", and a 753-leg evict run hung for two hours having delivered nothing.
+ */
+export const MAX_APPEND_CMDS = 1000;
+
+/**
+ * Byte ceiling for the batch-ingestion lane, deliberately NOT
+ * {@link MAX_RELAY_BODY_BYTES}.
+ *
+ * 1 MiB is right for `/send` (one signed command). It is wrong here by an order of
+ * magnitude: this lane exists to ingest 51..1000-leg fan-outs. A real signed
+ * `{cmd,hash,sigs}` envelope was MEASURED at 4,244 bytes, so a full
+ * {@link MAX_APPEND_CMDS} chunk is ~4.05 MiB. 8 MiB is that with 2x headroom, which
+ * keeps the COUNT cap the one that fires in practice — a byte-limit 413 tells a
+ * caller nothing about how many legs to send next.
+ *
+ * The prior sizing came from the claim in `relay.ts` that "a signed Pact command is
+ * small (well under a KB)". That is false for a real command carrying signers and a
+ * capability list; the measurement above supersedes it.
+ */
+export const MAX_BATCH_BODY_BYTES = 8 * 1024 * 1024;
+
+const mib = (n: number) => `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+
+/**
+ * Last-resort byte guard. Fires before the body is buffered, so the leg COUNT is
+ * not knowable here — the message names the observed size and the ceiling instead,
+ * which is still enough for a caller to halve its chunk size and retry.
+ */
+function makeSizeGuard(reject: (line: string) => void) {
+  return bodyLimit({
+    maxSize: MAX_BATCH_BODY_BYTES,
+    onError: (c: Context) => {
+      const got = Number(c.req.header("content-length") ?? 0);
+      const error =
+        `request body too large: ${got > 0 ? mib(got) : "unknown size"} ` +
+        `(max ${mib(MAX_BATCH_BODY_BYTES)} per request). ` +
+        `Reduce chunkSize — at most ${MAX_APPEND_CMDS} cmds per append.`;
+      reject(`pythia batch: REJECTED ${c.req.method} ${c.req.path} 413 — ${error}`);
+      return c.json({ code: PYTHIA_VALIDATION, error }, 413);
+    },
+  });
+}
 
 /**
  * Register the chunked batch-ingestion surface — `/stoachain/batch` and its
@@ -32,6 +87,9 @@ const sizeGuard = bodyLimit({
  * See `docs/work/guaranteed-batch-delivery/design.md` step 2 and CHANGELOG 3.3.14.
  */
 export function registerBatch(app: Hono, deps: BatchRouteDeps): void {
+  const reject = deps.onRejected ?? ((line: string) => console.warn(line));
+  const sizeGuard = makeSizeGuard(reject);
+
   app.post("/stoachain/batch", sizeGuard, async (c) => {
     const parsed = (await c.req.json().catch(() => null)) as {
       chainId?: unknown;
@@ -79,6 +137,18 @@ export function registerBatch(app: Hono, deps: BatchRouteDeps): void {
         throw new PythiaValidationError("cmds is required and must be a non-empty array");
       }
       cmds = parsed.cmds;
+
+      // The count cap is the one meant to fire: it names a number the caller can
+      // act on directly (halve the chunk), unlike a byte ceiling.
+      if (cmds.length > MAX_APPEND_CMDS) {
+        const error =
+          `too many cmds in one append: ${cmds.length} ` +
+          `(max ${MAX_APPEND_CMDS} per request). Split into smaller chunks.`;
+        reject(
+          `pythia batch: REJECTED append ${batchId} 413 — ${error}`,
+        );
+        return c.json({ code: PYTHIA_VALIDATION, error }, 413);
+      }
 
       if (parsed.referenceTags !== undefined) {
         if (!Array.isArray(parsed.referenceTags)) {

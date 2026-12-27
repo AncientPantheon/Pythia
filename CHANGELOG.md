@@ -9,6 +9,53 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.4.2] — 2026-12-27
+
+### Fixed — batch ingestion rejected khronoton-core's DEFAULT chunk size, and said nothing about it
+
+This is the ACTUAL cause of the two-hour VaultRewardsEvictor stall. v3.4.1 fixed two real
+delivery bugs but misdiagnosed this run: the legs never entered the batch at all.
+
+The hub logged 1,494 identical failures — `appendToBatch failed: 413 {"error":"Request body
+too large"}`, which is 498 legs x 3 retries. Reproduced here as a test, and it fails against
+v3.4.1 with `expected 413 to be 200`.
+
+**1. The ceiling was an order of magnitude too small for the lane's purpose.**
+`/stoachain/batch/:id/append` used `MAX_RELAY_BODY_BYTES` (1 MiB) — a ceiling sized for
+`/send`, which carries ONE signed command. This lane exists to ingest 51..1000-leg fan-outs.
+A real signed `{cmd,hash,sigs}` envelope is 4,244 bytes (measured by OuronetUI), so
+khronoton-core's default `chunkSize` of 1000 serialises to ~4.05 MiB and could never fit.
+**The client library's out-of-the-box default was unusable against this server.**
+
+The sizing came from a claim in `relay.ts` that "a signed Pact command is small (well under a
+KB)". That is false for a command carrying signers and a capability list. The lane now has
+its own `MAX_BATCH_BODY_BYTES` of 8 MiB — a full 1000-leg chunk with 2x headroom.
+
+**2. The 413 named neither the limit nor the observed size**, so the hub could only retry the
+identical oversized body. Both 413 paths now name real numbers and what to do:
+`too many cmds in one append: 1001 (max 1000 per request)` and
+`request body too large: 12.50 MiB (max 8.00 MiB per request). Reduce chunkSize — at most
+1000 cmds per append.` Both carry `code: "pythia_validation"`.
+
+Added an explicit `MAX_APPEND_CMDS = 1000` — deliberately EQUAL to khronoton-core's default
+chunkSize, so the library default is always valid — and sized the byte ceiling above it so the
+COUNT cap is the one that fires. A byte-limit 413 tells a caller nothing about how many legs
+to send next.
+
+**3. A rejection was completely invisible, which is why this cost two hours instead of two
+minutes.** The metering middleware skips any `status >= 400` (`meter.ts:174`), nothing logged
+a 413, and no panel showed one. 1,494 consecutive refusals produced zero signal anywhere in
+Pythia; the operator saw only an empty batch and a starving mempool. Ingestion refusals now go
+to an `onRejected` sink (defaults to `console.warn`) carrying method, path, batch id and the
+full reason.
+
+### Known gap
+
+The silent-413 problem is not unique to this lane — `send`, `broadcast`, `poll` and `read`
+still reject oversized bodies without a trace. Only the batch lane is fixed here, because it
+is the one that failed in production. Generalising the rejection sink across all relay lanes
+is backlogged.
+
 ## [3.4.1] — 2026-12-27
 
 ### Fixed — batch delivery could stall completely; a REGRESSION introduced in v3.4.0's predecessor
