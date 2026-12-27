@@ -389,14 +389,22 @@ describe("BatchFiller", () => {
     expect(submitFn.mock.calls[0][0]).toMatchObject({ id: "spare-node" });
   });
 
-  it("stops offering to a target that failed this tick, so one dead node cannot eat the whole batch", async () => {
-    // Placement prefers a target other than the item's own prior `targetId`, and a
-    // never-placed item has none — so every item of a FRESH batch resolves to the
-    // same first eligible target. If that target is dead but still listed, a failed
-    // submit leaves the item queued and the next item resolves to it again: the whole
-    // backlog is spent probing one broken node, every tick, forever. A target that
-    // has already failed this tick is therefore skipped for the rest of it.
-    const items: BatchItem[] = [0, 1, 2].map((index) => ({ index, cmd: notExpiredCmd(), state: "queued" }));
+  it("stands a DEAD node down after a run of failures, so it cannot eat the whole batch", async () => {
+    // Placement prefers a target other than the item's own prior `targetId`, and
+    // a never-placed item has none — so every item of a FRESH batch resolves to
+    // the same first eligible target. If that target is dead but still listed,
+    // nothing would ever be offered anywhere else: the failure leaves the item
+    // queued and the next tick repeats it, forever.
+    //
+    // It is stood down after TARGET_STRIKES_PER_TICK CONSECUTIVE failures, not
+    // one — a single rejection is an ITEM problem (see the next test), a run of
+    // them is a NODE problem. So a dead node costs exactly three probes per
+    // tick and the rest of the backlog goes somewhere that works.
+    const items: BatchItem[] = [0, 1, 2, 3, 4, 5].map((index) => ({
+      index,
+      cmd: notExpiredCmd(),
+      state: "queued",
+    }));
     const batches = makeBatches(
       items.map((item) => ({ batchId: "b1", chainId: 0, item })),
       [],
@@ -423,8 +431,55 @@ describe("BatchFiller", () => {
 
     await filler.tick();
 
-    expect(offers.filter((id) => id === "dead-node")).toHaveLength(1);
-    expect(offers.filter((id) => id === "live-node")).toHaveLength(2);
+    expect(offers.filter((id) => id === "dead-node")).toHaveLength(3);
+    // The three it swallowed stay queued for the next tick; the rest land.
+    expect(offers.filter((id) => id === "live-node")).toHaveLength(3);
+    expect(callCount(batches.markPlaced)).toBe(3);
+  });
+
+  it("does not let ONE rejected item stall the rest of the batch on a healthy node", async () => {
+    // v3.3.18 skipped a target for the rest of the tick after a single failed
+    // delivery, to stop a dead-but-listed node absorbing the whole backlog.
+    // That conflated TWO different things: "this target is dead" and "this ITEM
+    // was rejected". A node rejects an individual item for item-specific
+    // reasons — an expired TTL, a duplicate already in its mempool, a bad
+    // signature — and answers perfectly well for every other item. Treating
+    // that as a dead target means one poisoned leg disables a healthy node, and
+    // once every target is disabled the tick places NOTHING. For a 753-leg
+    // batch that is the difference between draining and crawling.
+    const items: BatchItem[] = [0, 1, 2, 3].map((index) => ({
+      index,
+      cmd: notExpiredCmd(),
+      state: "queued",
+    }));
+    const batches = makeBatches(
+      items.map((item) => ({ batchId: "b1", chainId: 0, item })),
+      [],
+    );
+    const offered: number[] = [];
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async (_t, cmds) => {
+      const index = items.findIndex((it) => it.cmd === cmds[0]);
+      offered.push(index);
+      // Item 0 only: the node ANSWERED, and rejected this one transaction.
+      return index === 0
+        ? { accepted: 0, keys: null, failure: "status 400: Transaction expired" }
+        : { accepted: 1, keys: [`rk-${index}`] };
+    });
+
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "only-node", url: "https://only", pool: "upload" }],
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    // Every item still gets its turn; the healthy node is not written off.
+    expect(offered).toEqual([0, 1, 2, 3]);
+    expect(callCount(batches.markPlaced)).toBe(3);
   });
 
   it("marks a placed item mined once the mempool snapshot reports it mined", async () => {
@@ -468,7 +523,52 @@ describe("BatchFiller", () => {
     expect(batches.markMined).not.toHaveBeenCalled();
   });
 
-  it("requeues a placed item whose mempool status is piling-up", async () => {
+  it("does NOT requeue a piling-up placement that is merely slow to mine", async () => {
+    // `piling-up` means "pending past 5 minutes". For a large batch that is the
+    // NORMAL state, not a failure: at the chain's own block-gas ceiling a
+    // several-hundred-leg batch takes far longer than five minutes to mine, so
+    // nearly every leg passes the threshold while sitting healthily in a
+    // mempool. Requeueing on that alone re-offers a transaction the node
+    // already holds — wasted round trips at best, and at worst a rejection that
+    // counts as a strike against a perfectly good target. Both compete with
+    // placing the legs that have NOT been delivered yet.
+    const item: BatchItem = {
+      index: 0,
+      cmd: notExpiredCmd(),
+      state: "placed",
+      requestKey: "rk-slow",
+      targetId: "node-a",
+    };
+    const batches = makeBatches([], [{ batchId: "b1", item }]);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: {
+        snapshot: () =>
+          snapshotWithKeys([
+            {
+              requestKey: "rk-slow",
+              status: "piling-up",
+              targetId: "node-a",
+              url: "https://a",
+              pool: "upload",
+              // Placed 6 minutes ago: past the piling-up threshold, nowhere
+              // near "the node has lost it".
+              placedAt: new Date(NOW_MS - 6 * 60_000).toISOString(),
+            },
+          ]),
+      },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(callCount(batches.requeue)).toBe(0);
+  });
+
+  it("requeues a placed item the node has PRESUMABLY LOST — piling-up and long past the window", async () => {
     const item: BatchItem = { index: 0, cmd: undefined, state: "placed", requestKey: "rk1", targetId: "node-a" };
     const batches = makeBatches([], [{ batchId: "b1", item }]);
     const filler = new BatchFiller({
@@ -477,7 +577,15 @@ describe("BatchFiller", () => {
       mempool: {
         snapshot: () =>
           snapshotWithKeys([
-            { requestKey: "rk1", status: "piling-up", targetId: "node-a", url: "https://a", pool: "upload", placedAt: "x" },
+            {
+              requestKey: "rk1",
+              status: "piling-up",
+              targetId: "node-a",
+              url: "https://a",
+              pool: "upload",
+              // Well past PLACEMENT_PRESUMED_LOST_MS: no longer "slow to mine".
+              placedAt: new Date(NOW_MS - 45 * 60_000).toISOString(),
+            },
           ]),
       },
       placements: makePlacements(),

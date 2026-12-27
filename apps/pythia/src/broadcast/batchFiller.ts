@@ -18,6 +18,26 @@ const DEFAULT_INTERVAL_MS = 15_000;
  * more than once an hour — so it rides the tick rate-limited rather than on its own loop. */
 const PRUNE_INTERVAL_MS = 3_600_000;
 
+/** Consecutive failed deliveries before a target is stood down for the rest of
+ * a tick. Three, not one: see the `strikes` comment in `drain()` — one strike
+ * cannot tell a dead node from a single rejected transaction. */
+const TARGET_STRIKES_PER_TICK = 3;
+
+/**
+ * How long a PLACED-but-unmined leg is left alone before the filler presumes
+ * the node lost it and re-offers it elsewhere.
+ *
+ * Deliberately far longer than `MempoolObserver`'s 5-minute `piling-up`
+ * threshold, which is a DISPLAY signal ("this has been pending a while"), not
+ * a delivery verdict. At the chain's own block-gas ceiling a several-hundred-
+ * leg batch takes tens of minutes to mine, so almost every leg becomes
+ * piling-up while sitting perfectly healthily in a mempool. Recycling on that
+ * alone re-offers transactions the node already holds — wasted round trips
+ * that compete with placing the legs still waiting, and a rejection risk that
+ * counts strikes against a healthy target.
+ */
+const PLACEMENT_PRESUMED_LOST_MS = 30 * 60_000;
+
 export interface BatchFillerOptions {
   batches: BatchStore;
   targets: () => Array<{ id: string; url: string; pool: "upload" | "observation" }>;
@@ -140,16 +160,28 @@ export class BatchFiller {
     // Step 4: drip-feed those queued items onto targets with headroom, in
     // targets()'s own order, preferring a target other than the item's own
     // prior targetId unless it's the only one with headroom at all.
-    // A target whose delivery attempt already failed this tick. Placement prefers a target
-    // other than the item's own prior `targetId`, and a never-placed item has
-    // none — so every item of a FRESH batch resolves to the same first eligible
-    // target. A dead-but-still-listed target would therefore absorb the whole
-    // backlog one failed round-trip at a time, every tick, with nothing else ever
-    // offered anywhere: the failure leaves the item `queued`, so the next tick
-    // repeats it. Skipping a target for the rest of the tick costs one probe per
-    // tick instead of the entire batch, and still retries it on the next one (a
-    // node that recovers must not be written off permanently).
-    const failedThisTick = new Set<string>();
+    // CONSECUTIVE failed deliveries per target, this tick. Reset by any
+    // success, and a target is stood down only once it reaches
+    // TARGET_STRIKES_PER_TICK.
+    //
+    // The count is the whole point. Placement prefers a target other than the
+    // item's own prior `targetId`, and a never-placed item has none, so every
+    // leg of a FRESH batch resolves to the same first eligible target — a
+    // dead-but-still-listed target would absorb the entire backlog one failed
+    // round trip at a time, every tick, forever. That is why targets are stood
+    // down at all.
+    //
+    // But a single strike is wrong, and shipping it was a regression: a node
+    // rejects an INDIVIDUAL item for item-specific reasons — an expired TTL, a
+    // transaction already in its mempool, a bad signature — while answering
+    // perfectly for every other leg. One-strike conflated "this target is
+    // dead" with "this item was rejected", so one poisoned leg stood down a
+    // healthy node, and once every target was stood down the tick placed
+    // NOTHING. On a 753-leg batch that is the difference between draining and
+    // crawling. Consecutive failures separate the two: a dead node fails every
+    // item in a row and is stood down after three, while a bad item costs one
+    // strike that the next success clears.
+    const strikes = new Map<string, number>();
 
     for (const entry of stillQueued) {
       const { batchId, chainId, item } = entry;
@@ -158,7 +190,9 @@ export class BatchFiller {
       // still never be offered to a node. Checked before any headroom is spent.
       if (isExpired(item.cmd, nowSeconds)) continue;
       const eligible = currentTargets.filter(
-        (t) => (headroom.get(t.id) ?? 0) > 0 && !failedThisTick.has(t.id),
+        (t) =>
+          (headroom.get(t.id) ?? 0) > 0 &&
+          (strikes.get(t.id) ?? 0) < TARGET_STRIKES_PER_TICK,
       );
       if (eligible.length === 0) continue;
       const target = eligible.find((t) => t.id !== item.targetId) ?? eligible[0];
@@ -179,15 +213,15 @@ export class BatchFiller {
         //
         // The pair itself still commits together: a crash between these two writes would
         // leave a placed item with no placement record, which nothing could reconcile.
+        strikes.set(target.id, 0); // it answered — any earlier strike was the ITEM
         withBroadcastTransaction(() => {
           this.batches.markPlaced(batchId, item.index, key, target.id);
           this.placements.record(key, [{ targetId: target.id, url: target.url, pool: target.pool }]);
         });
       } else {
-        // Left queued and reconsidered next tick — but this target is now out of
-        // the running for the rest of THIS tick, so the remaining backlog goes
-        // somewhere that works instead of repeating the same failure.
-        failedThisTick.add(target.id);
+        // Left queued and reconsidered next tick. One strike against this
+        // target; only a RUN of them stands it down (see `strikes`).
+        strikes.set(target.id, (strikes.get(target.id) ?? 0) + 1);
       }
     }
 
@@ -219,7 +253,9 @@ export class BatchFiller {
           } else if (
             item.targetId === undefined ||
             !currentTargetIds.has(item.targetId) ||
-            mempoolKey?.status === "piling-up"
+            (mempoolKey?.status === "piling-up" &&
+              nowMs - new Date(mempoolKey.placedAt).getTime() >=
+                PLACEMENT_PRESUMED_LOST_MS)
           ) {
             this.batches.requeue(batchId, item.index);
           }

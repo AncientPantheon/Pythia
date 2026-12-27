@@ -9,6 +9,49 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.4.1] — 2026-12-27
+
+### Fixed — batch delivery could stall completely; a REGRESSION introduced in v3.4.0's predecessor
+
+Found while investigating a VaultRewardsEvictor run that had been going for two hours against a
+58-minute baseline. Two defects compound, and together they can take delivery from draining to
+near-stopped.
+
+**1. One rejected transaction stood down a healthy node (regression, v3.3.18).**
+v3.3.18 added "skip a target for the rest of the tick after a failed delivery", to stop a
+dead-but-listed node absorbing an entire backlog. That conflated two different things: *this target
+is dead* and *this item was rejected*. A node rejects an INDIVIDUAL transaction for item-specific
+reasons — an expired TTL, a transaction already in its mempool, a bad signature — while answering
+perfectly for every other leg. One strike meant one poisoned leg stood down a healthy node, and
+once every target was stood down the tick placed **nothing at all**.
+
+Reproduced: four queued legs, one healthy node, the node rejecting only leg 0 →
+`expected [0] to deeply equal [0,1,2,3]`. Legs 1-3 were never offered.
+
+A target is now stood down after **three consecutive** failures, reset by any success. A dead node
+fails every item in a row and costs exactly three probes per tick; a single bad item costs one
+strike that the next success clears.
+
+**2. A leg that was merely slow to mine was recycled and re-offered.**
+`piling-up` means "pending past five minutes". For a large batch that is the NORMAL state, not a
+failure: at the chain's own block-gas ceiling a several-hundred-leg batch takes tens of minutes to
+mine, so nearly every leg crosses the threshold while sitting healthily in a mempool. The filler
+requeued on that alone, re-offering transactions the node already held — hundreds of wasted round
+trips per cycle, competing with the legs that had not been delivered yet, and (with defect 1) a
+rejection risk that stood down healthy targets.
+
+A placement is now recycled only once it is piling-up AND older than
+`PLACEMENT_PRESUMED_LOST_MS` (30 minutes) — far above the 5-minute display threshold, which was
+never a delivery verdict. A genuinely lost placement is still recovered; a slow one is left alone.
+
+### Correction to the consumer handoff
+
+`docs/HANDOFF-pythia-to-hub-batch-adoption.md` §5 told the Ouronet Hub to "expect re-offer churn,
+it is normal" and called it harmless because re-offering the same signed command is idempotent on
+chain. That was wrong in its consequences: idempotent on chain is not free in the gateway, and
+combined with the one-strike rule it was a stall rather than churn. The guidance stands corrected
+here; the behaviour it described is now largely gone.
+
 ## [3.4.0] — 2026-12-27
 
 ### Added — `POST /stoachain/simulate-batch`, a batched `/local` gas-simulation lane
