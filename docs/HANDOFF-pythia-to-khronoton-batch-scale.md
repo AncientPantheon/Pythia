@@ -1,5 +1,5 @@
 PYTHIA -> KHRONOTON-CORE: batch sizing, chunking and TTL must be derived, not constants
-2026-12-28 · Pythia v3.5.0 · supersedes HANDOFF-pythia-to-khronoton-chunking.md
+2026-12-28 · Pythia v3.5.0 (shipped) · supersedes HANDOFF-pythia-to-khronoton-chunking.md
 
 ================================================================================
 0 · WHY THIS REPLACES THE EARLIER HANDOFF
@@ -108,16 +108,27 @@ THE CONSEQUENCE FOR YOUR API, which is the whole point of this handoff:
     Suggested: clamp hard at 172,800, and derive from absorption rather than a
     per-leg constant:
 
-        ttl = min(172800, (legs / 0.49) * SAFETY)     with SAFETY ~3-4
+        ttl = min(172800, ceil((legs / 0.49) * 2.5))
 
-    For 10,000 legs that is ~17-23 h: honest, and nowhere near the ceiling.
+    2.5 is not a safety factor I picked — it is (1 + LOST_FACTOR), the exact
+    margin Pythia's admission check now enforces, because a lost leg needs
+    1.5 x drain before it is even convicted and another 1.0 x to be re-placed
+    and mined. Sign below it and the batch is refused at the door.
+
+    *** CONCRETE REQUIRED MINIMUMS, verified end to end against the shipped store:
+          1,000 legs ->   5,103 s (1.5 h)
+         10,000 legs ->  51,021 s (14.2 h)
+         25,000 legs -> 127,552 s (35.4 h)   <- the cap
+        Largest batch ANY legal TTL can satisfy: 33,868 legs.
+        (33,869 needs 172,801.02 s, just past chainweb's ceiling.)
 
 (e) EXPOSE A WAVE API, AND REFUSE TO BUILD A BATCH LARGER THAN ONE WAVE.
 
     This is the new ask and the most important one.
 
-    Pythia now caps a batch at MAX_BATCH_ITEMS = 25,000, derived as 30% of the
-    TTL ceiling at the conservative absorption rate (14.2 h drain, 3.4x margin).
+    Pythia now caps a batch at MAX_BATCH_ITEMS = 25,000. At the conservative
+    absorption rate that is a 14.2 h drain, and with the recovery window
+    reserved it consumes 127,551 s = 74% of the 172,800 s TTL ceiling.
     Over that, `append` returns 413. Pythia ALSO refuses at `finalize` any batch
     whose projected drain — computed across the WHOLE undelivered backlog, not
     just that batch — exceeds the batch's own earliest leg expiry. So splitting
@@ -150,10 +161,27 @@ THE CONSEQUENCE FOR YOUR API, which is the whole point of this handoff:
       max items per BATCH : 25,000    -> 413 code pythia_validation
       every message names the observed value, the limit and the remedy
 
+      THREE PER-LEG DOORS, each naming 0-based indices WITHIN THE CHUNK
+      (capped at 10, then "and N more") -> 400 code pythia_validation:
+        legs-unreadable-ttl   meta.creationTime/meta.ttl not numeric
+                              (ttl as the STRING "3600" is the usual cause)
+        legs-expiry-too-far   expiry beyond 172,800 s from now
+                              (creationTime in MILLISECONDS is the usual cause)
+        legs-already-expired  deadline already past
+
+      Both of the first two were accidental cross-consumer DoS vectors before
+      v3.5.0: such a leg is immune to the feasibility check at any size while
+      still counting toward the projection that refuses every OTHER caller.
+      If khronoton validates these client-side before sending, adopters never
+      see them — which is the better outcome for everyone.
+
   POST /stoachain/batch/<id>/finalize
       refuses, WITHOUT finalizing, when the projected drain of the whole
-      undelivered backlog exceeds this batch's earliest leg expiry
+      undelivered SAME-CHAIN backlog exceeds this batch's earliest leg expiry
                                       -> 400 code pythia_validation
+      The same projection also runs on APPEND, because delivery begins at the
+      first append (the filler has no `finalized` filter) — so an infeasible
+      run is refused with zero legs in the system rather than 25,000.
 
   POST /stoachain/batch, status GET   : 8 MiB ceiling
   POST /stoachain/send, /broadcast    : 1 MiB, bare "Request body too large"
