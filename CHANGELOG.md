@@ -9,6 +9,34 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.4.3] — 2026-12-27
+
+### Fixed — a fresh batch landed entirely on ONE node, which caps real throughput at ~10k legs
+
+Found while answering "what happens when we evict 10,000 transactions?". Intake was never the
+problem at that size; placement was.
+
+Placement prefers "a target other than the item's own prior target". A never-placed item has
+no prior target, so for every leg of a FRESH batch that predicate resolved to the same first
+eligible target. The whole backlog went to one node until its headroom ran out.
+
+Measured before the fix: 8 queued legs across a 4-node fleet produced
+`expected [ 'node-a' ] to deeply equal [ 'node-a', 'node-b', 'node-c', 'node-d' ]` — all 8 on
+one node, 0 on the other three.
+
+At evict scale this is the binding constraint. `NODE_MEMPOOL_CAPACITY` is 10,000, which is
+chainweb's own `maxNumPending`, and beyond it chainweb **silently truncates** further inserts.
+A 10,000-leg fan therefore landed exactly at one node's ceiling — and the headroom estimate
+subtracts only Pythia's OWN placed keys, so it cannot see the node's other traffic and the
+real ceiling is lower. A truncated insert still returns a request key, so those legs read as
+`placed`, never mine, and are indistinguishable from merely slow ones until their TTL lapses.
+
+Placement now rotates across eligible targets within a tick. Re-placed items still avoid the
+target that already holds them, falling back to it only when it is the only one left.
+
+Secondary benefit: the hub measured chain 0 at 57% of its gas budget with intake as the
+limiter. Spreading the fan keeps more of the fleet's mempools stocked.
+
 ## [3.4.2] — 2026-12-27
 
 ### Fixed — batch ingestion rejected khronoton-core's DEFAULT chunk size, and said nothing about it

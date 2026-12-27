@@ -389,6 +389,56 @@ describe("BatchFiller", () => {
     expect(submitFn.mock.calls[0][0]).toMatchObject({ id: "spare-node" });
   });
 
+  it("SPREADS a fresh batch across the whole fleet instead of filling one node to capacity", async () => {
+    // A never-placed item has no prior `targetId`, so "prefer a target other than
+    // the item's own prior target" used to resolve to the SAME first eligible
+    // target for every leg of a fresh batch. That concentrates the entire backlog
+    // on one node until its 10,000-key headroom is exhausted.
+    //
+    // At evict scale this is the binding constraint: a 10,000-leg fan would land
+    // ALL of it on one node, exactly at chainweb's `maxNumPending`, which silently
+    // truncates further inserts. And the headroom estimate only subtracts Pythia's
+    // OWN placed keys — it cannot see the node's other traffic — so real capacity
+    // is lower than 10,000 and the truncation starts earlier. A truncated insert
+    // still returns a request key, so those legs read as placed, never mine, and
+    // are indistinguishable from slow ones until their TTL lapses.
+    const entries = Array.from({ length: 8 }, (_, i) => ({
+      batchId: "b1",
+      chainId: 0,
+      item: { index: i, cmd: notExpiredCmd(), state: "queued" } as BatchItem,
+    }));
+    const batches = makeBatches(entries, []);
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({
+      accepted: 1,
+      keys: ["rk"],
+    }));
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [
+        { id: "node-a", url: "https://a", pool: "upload" },
+        { id: "node-b", url: "https://b", pool: "upload" },
+        { id: "node-c", url: "https://c", pool: "upload" },
+        { id: "node-d", url: "https://d", pool: "upload" },
+      ],
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(submitFn).toHaveBeenCalledTimes(8);
+    const perTarget = new Map<string, number>();
+    for (const call of submitFn.mock.calls) {
+      const id = (call[0] as { id: string }).id;
+      perTarget.set(id, (perTarget.get(id) ?? 0) + 1);
+    }
+    // Every node carries its even share — not 8 on one node and 0 on the rest.
+    expect([...perTarget.keys()].sort()).toEqual(["node-a", "node-b", "node-c", "node-d"]);
+    expect([...perTarget.values()]).toEqual([2, 2, 2, 2]);
+  });
+
   it("stands a DEAD node down after a run of failures, so it cannot eat the whole batch", async () => {
     // Placement prefers a target other than the item's own prior `targetId`, and
     // a never-placed item has none — so every item of a FRESH batch resolves to

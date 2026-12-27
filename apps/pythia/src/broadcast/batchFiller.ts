@@ -183,6 +183,23 @@ export class BatchFiller {
     // strike that the next success clears.
     const strikes = new Map<string, number>();
 
+    // Rotation cursor for THIS tick. Without it, `prefer a target other than the
+    // item's prior one` degenerates to "always the first eligible target" for a
+    // fresh batch, because a never-placed item has no prior target. One node then
+    // absorbs the whole backlog up to its headroom.
+    //
+    // That is the binding constraint at evict scale: a 10,000-leg fan would land
+    // entirely on one node, exactly at NODE_MEMPOOL_CAPACITY, where chainweb
+    // silently truncates further inserts — and the headroom figure counts only
+    // Pythia's OWN placed keys, so the node's real capacity is lower and the
+    // truncation starts sooner. A truncated insert still returns a request key, so
+    // those legs look placed, never mine, and are indistinguishable from merely
+    // slow ones until their TTL lapses.
+    //
+    // Spreading also fills blocks better: the hub measured chain 0 at 57% of its
+    // gas budget while intake, not the chain, was the limiter.
+    let rotation = 0;
+
     for (const entry of stillQueued) {
       const { batchId, chainId, item } = entry;
       // Belt-and-braces behind step 1's sweep: a row the sweep has not reached
@@ -195,7 +212,11 @@ export class BatchFiller {
           (strikes.get(t.id) ?? 0) < TARGET_STRIKES_PER_TICK,
       );
       if (eligible.length === 0) continue;
-      const target = eligible.find((t) => t.id !== item.targetId) ?? eligible[0];
+      // Re-placed items still avoid the target that already has them — unless it
+      // is the only one left, which is what `preferred.length === 0` means here.
+      const preferred = eligible.filter((t) => t.id !== item.targetId);
+      const pool = preferred.length > 0 ? preferred : eligible;
+      const target = pool[rotation++ % pool.length]!;
 
       const remaining = headroom.get(target.id) ?? 0;
       headroom.set(target.id, remaining - 1);
