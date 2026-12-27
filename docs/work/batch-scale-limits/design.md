@@ -127,6 +127,27 @@ takes 50 ticks (~12 min) against a 14 h drain: irrelevant.
 
 The reentrancy guard added in v3.3.18 already prevents a long tick from overlapping the next.
 
+## The cap and the recovery factor are coupled — neither is independently tunable
+
+Worth recording because it is not obvious and a future change to either number can silently
+break the other.
+
+A genuinely lost leg is recovered only after `presumed_lost_ms`, and then has to be re-placed
+and mined. The worst case is a full re-drain:
+
+    total recovery = (placed / rate) * 1.5   +   (placed / rate)
+
+At the 25,000 cap: 21.3 h + 14.2 h = **35.4 h, inside the 48 h TTL ceiling with 12.6 h spare.**
+At 50,000 it would be 42.5 h + 28.3 h = 70.8 h, well past the ceiling — a lost leg could never
+be recovered in time.
+
+So `MAX_BATCH_ITEMS = 25,000` is not only a drain-time budget; it is also what keeps
+`LOST_FACTOR = 1.5` safe. Raising the cap without lowering the factor (or vice versa) breaks
+recovery for lost legs silently — they would simply expire. Any change to one must be
+re-checked against this inequality:
+
+    (N / rate) * (1 + LOST_FACTOR)  <  MAX_CHAIN_TTL_SECONDS
+
 ## Delivery begins at APPEND, not at finalize — so the check must run on both
 
 `QUEUED_ACROSS_BATCHES_SQL` selects `batch_items.state = 'queued'` across all batches with
