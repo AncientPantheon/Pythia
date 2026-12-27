@@ -191,16 +191,21 @@ export function registerBatch(app: Hono, deps: BatchRouteDeps): void {
 
     const result = deps.store.append(batchId, items);
     if ("error" in result) {
-      // A capacity refusal is a 413, exactly like the per-chunk count cap above: the body
-      // is well-formed, there is simply no room for these legs. 400 would tell a client
-      // "you sent something invalid" when the correct reaction is "send fewer, or send the
-      // rest as a new batch". The cause comes from the store's `reason` discriminant, never
+      // Status is the ONLY per-reason decision here; logging is unconditional. A capacity
+      // refusal is a 413, exactly like the per-chunk count cap above: the body is
+      // well-formed, there is simply no room for these legs, and "send fewer, or start a
+      // new batch" is the right reaction. An unknown batch is a 404. Everything else — the
+      // three per-leg doors and the drain projection — is a 400: well-formed, but
+      // undeliverable, and no smaller chunk would help, so 413 would advise the one thing
+      // that cannot work. The cause comes from the store's `reason` discriminant, never
       // from matching its prose, so rewording a message cannot change a status code.
-      if (result.reason === "over-capacity") {
-        reject(`pythia batch: REJECTED append ${batchId} 413 — ${result.error}`);
-        return c.json({ code: PYTHIA_VALIDATION, error: result.error }, 413);
-      }
-      const status = result.reason === "unknown-batch" ? 404 : 400;
+      const status =
+        result.reason === "over-capacity" ? 413 : result.reason === "unknown-batch" ? 404 : 400;
+      // Deliberately not a list of reasons: on 2026-12-27, 1,494 silent rejections cost two
+      // hours, and a per-reason allow-list is exactly how the next reason code ships
+      // unlogged. Default to logging; let the status switch above be the only thing a new
+      // reason has to opt into.
+      reject(`pythia batch: REJECTED append ${batchId} ${status} — ${result.error}`);
       return c.json({ code: PYTHIA_VALIDATION, error: result.error }, status);
     }
 
@@ -226,7 +231,13 @@ export function registerBatch(app: Hono, deps: BatchRouteDeps): void {
 
     const result = deps.store.finalize(batchId, parsed.totalExpected);
     if ("error" in result) {
-      const status = deps.store.status(batchId) === undefined ? 404 : 400;
+      // Same shape as append: status per reason, logging unconditional. A feasibility
+      // refusal is 400, not 413 — the request is well-formed and no smaller chunk would
+      // help; the batch as signed cannot be delivered before its own legs expire. It is
+      // also the refusal an operator most needs to see, since the alternative was
+      // discovering the same arithmetic hours later as a pile of dead legs.
+      const status = result.reason === "unknown-batch" ? 404 : 400;
+      reject(`pythia batch: REJECTED finalize ${batchId} ${status} — ${result.error}`);
       return c.json({ code: PYTHIA_VALIDATION, error: result.error }, status);
     }
 

@@ -1,5 +1,10 @@
 import type { FetchImpl } from "../dial/index.js";
-import type { BatchItem, BatchStore } from "./batchStore.js";
+import {
+  CHAIN_ABSORPTION_LEGS_PER_SEC,
+  type BatchItem,
+  type BatchStore,
+  LOST_FACTOR,
+} from "./batchStore.js";
 import { withBroadcastTransaction } from "./db.js";
 import type { MempoolSnapshot } from "./mempoolObserver.js";
 import type { PlacementStore } from "./placements.js";
@@ -20,13 +25,17 @@ export const NODE_MEMPOOL_CAPACITY = 10_000;
  * Derivation, not a guess: placement's job is to keep the mempool stocked FASTER than the
  * chain drains it, not to empty the queue instantly. Chain 0 consumes ~0.73 legs/sec —
  * ~11 legs per 15s tick — so 500 per tick (~33 legs/sec) is a ~45x margin over the drain
- * rate while bounding ONE tick to ~20s of sequential dialling and ~2 MB of parsed rows
- * AT ANY BACKLOG SIZE. Unbounded, an 8-node fleet reads up to
+ * rate while bounding the QUEUED READ and the dial loop to ~20s of sequential dialling and
+ * ~2 MB of parsed rows, whatever the backlog. Unbounded, an 8-node fleet reads up to
  * 8 x NODE_MEMPOOL_CAPACITY = 80,000 rows of ~4.2 KB signed command each: ~105 MB held
  * and ~17 minutes of dialling in a single tick at 25,000 legs.
  *
  * The pacing costs nothing: stocking a full 25,000-leg batch takes 50 ticks (~12 min)
  * against that batch's own ~14 h drain.
+ *
+ * Scope, stated honestly: this bounds steps 3 and 4 only. Step 5's reconcile still reads
+ * every placed row with no limit and can issue an UPDATE per row — a 4-column projection
+ * that never parses `cmd`, so a few MB rather than the ~105 MB above, but not bounded.
  */
 export const MAX_PLACEMENTS_PER_TICK = 500;
 
@@ -42,19 +51,114 @@ const PRUNE_INTERVAL_MS = 3_600_000;
 const TARGET_STRIKES_PER_TICK = 3;
 
 /**
- * How long a PLACED-but-unmined leg is left alone before the filler presumes
- * the node lost it and re-offers it elsewhere.
+ * Consecutive failed offers of one ITEM — across ticks, not within one — before it is
+ * skipped as the suspect rather than charged to another target.
  *
- * Deliberately far longer than `MempoolObserver`'s 5-minute `piling-up`
- * threshold, which is a DISPLAY signal ("this has been pending a while"), not
- * a delivery verdict. At the chain's own block-gas ceiling a several-hundred-
- * leg batch takes tens of minutes to mine, so almost every leg becomes
- * piling-up while sitting perfectly healthily in a mempool. Recycling on that
- * alone re-offers transactions the node already holds — wasted round trips
- * that compete with placing the legs still waiting, and a rejection risk that
- * counts strikes against a healthy target.
+ * This is what stops a poisoned queue head from blocking the whole queue behind it. The
+ * queued read is strict FIFO (`ORDER BY seq`) and `requeue` never touches `seq`, so a
+ * permanently failing row keeps its head position indefinitely. Every failure strikes a
+ * TARGET, and once every target is struck out `eligible` is empty for the rest of the tick
+ * — headroom only falls and strikes only rise, so nothing can refill it. With a K-node
+ * fleet, 3K consecutively-failing head rows therefore stand the entire fleet down, the
+ * tick places NOTHING, and the next tick reads the identical rows: the backlog behind them
+ * is never even read. The only escape was the abandoned-batch prune, i.e. up to 7 DAYS of
+ * stalled delivery for every batch sharing the queue.
+ *
+ * It is reachable, not theoretical: a cmd with no parseable `meta.creationTime`/`meta.ttl`
+ * stores `expires_at` NULL, so `sweepExpired` can never retire it and `isExpired` keeps
+ * returning false — it is offered forever, and every node rejects it.
+ *
+ * Three, for the same reason as TARGET_STRIKES_PER_TICK: one failure cannot tell a bad
+ * item from a node that happened to answer badly once. A skipped item is not abandoned —
+ * the strike map is cleared by the hourly prune, so it is retried every hour instead of
+ * every tick.
  */
-const PLACEMENT_PRESUMED_LOST_MS = 30 * 60_000;
+const ITEM_STRIKES = 3;
+
+/**
+ * FLOOR under how long a PLACED-but-unmined leg is left alone before the filler
+ * presumes the node lost it and re-offers it elsewhere. The effective threshold is
+ * derived per tick — see {@link presumedLostThresholdMs}.
+ *
+ * Deliberately far longer than `MempoolObserver`'s 5-minute `piling-up` threshold,
+ * which is a DISPLAY signal ("this has been pending a while"), not a delivery verdict.
+ * At the chain's own block-gas ceiling a several-hundred-leg batch takes tens of
+ * minutes to mine, so almost every leg becomes piling-up while sitting perfectly
+ * healthily in a mempool. Recycling on that alone re-offers transactions the node
+ * already holds — wasted round trips that compete with placing the legs still waiting,
+ * and a rejection risk that counts strikes against a healthy target.
+ */
+const PLACEMENT_PRESUMED_LOST_FLOOR_MS = 30 * 60_000;
+
+/*
+ * LOST_FACTOR is imported from `./batchStore.js`, NOT declared here, and that is
+ * load-bearing rather than tidiness.
+ *
+ * The same number appears on both sides of one inequality. `BatchStore` admits a batch
+ * only when `now + drain * (1 + LOST_FACTOR) <= deadline`, reserving a recovery window;
+ * this file spends exactly that window, convicting a silent leg at `drain * LOST_FACTOR`
+ * so a full `drain * 1.0` remains to re-place and mine it.
+ *
+ * Two copies that drift apart break the coupling SILENTLY: admission would reserve a
+ * window of one size while conviction waited for another, and a genuinely lost leg would
+ * be convicted after its TTL had already lapsed — never re-offered while it could still
+ * have landed. There is no test that would notice. One definition, imported.
+ */
+
+/**
+ * How long a placed leg may sit `piling-up` before this tick presumes it lost, derived
+ * from the size of the placed backlog whose wait is being judged.
+ *
+ * A FIXED threshold is wrong by more than an order of magnitude at batch scale, and
+ * raising it again (v3.4.1 already took it 5min -> 30min) is the patchwork this design
+ * replaces. `piling-up` only means "placed and not observed mined after 5 minutes" — the
+ * NORMAL state of a leg waiting its turn, not evidence of loss. 25,000 placed legs drain
+ * in ~14.2 h at CHAIN_ABSORPTION_LEGS_PER_SEC, so under a 30-minute verdict every one of
+ * them is convicted while sitting perfectly healthily in a mempool, requeued, and
+ * re-offered — competing with fresh legs for the bounded per-tick budget, so a large
+ * batch never converges.
+ *
+ * The input is the HIGH-WATER mark of the placed backlog (`peakPlaced`), not the count
+ * placed right now, and that distinction is load-bearing — do not "simplify" it back to
+ * the current count. `markMined` deletes rows, so the live count falls monotonically
+ * through a drain while leg age rises, and a threshold derived from it SHRINKS toward the
+ * ages it has already justified. The two cross. For 25,000 legs at 0.49/sec:
+ *
+ *     P(t) = 25,000 - 0.49t      threshold(t) = 3.0612 * P(t) seconds      age ~ t
+ *     cross at t = 3.0612 * 25,000 / (1 + LOST_FACTOR) = 30,612 s = 8.5 h, P = 10,000
+ *
+ * At that single tick all 10,000 still-placed legs are piling-up and past the shrunken
+ * threshold, so all 10,000 — healthy, 60 % through a legitimate drain — are requeued at
+ * once and deliberately re-offered to a DIFFERENT node, duplicating each tx into a second
+ * mempool. The cascade repeats with ratio 1/(1 + LOST_FACTOR) = 0.4: 10,000, 4,000, 1,600,
+ * 640, which converges but burns ~16,700 spurious round trips out of the bounded 500/tick
+ * budget. Taking the maximum makes the threshold NON-DECREASING while a backlog exists, so
+ * a batch keeps the verdict its own size earned.
+ *
+ * The count itself comes from step 5's existing `allPlacedAcrossBatches()` read: a cheap
+ * projection that never parses `cmd`, so this costs nothing extra, and placed legs are
+ * exactly the population whose queue wait is in question.
+ *
+ *     expected_drain_ms = (peakPlacedCount / CHAIN_ABSORPTION_LEGS_PER_SEC) * 1000
+ *     threshold         = max(PLACEMENT_PRESUMED_LOST_FLOOR_MS,
+ *                             expected_drain_ms * LOST_FACTOR)
+ *
+ * Sanity checks:
+ * - 753 placed (the hub's measured evict): 753 / 0.49 = 1,537 s x 1.5 = **~38 min** — the
+ *   floor is not binding and the threshold already tracks the real backlog.
+ * - 25,000 placed: 51,020 s = 14.17 h x 1.5 = **~21.3 h**, latched there for the whole
+ *   drain — correctly longer than the ~14.2 h the batch legitimately needs, so no healthy
+ *   leg is convicted at any point in it.
+ * - the floor binds at or below 588 placed (588 / 0.49 = 1,200 s, x1.5 = exactly the
+ *   floor): **30 min**, i.e. today's behaviour preserved exactly for small backlogs.
+ *
+ * It stays a real bound rather than infinity: past its own backlog's drain plus the 1.5x
+ * margin, a silent leg has been lost and is re-offered elsewhere.
+ */
+function presumedLostThresholdMs(peakPlacedCount: number): number {
+  const expectedDrainMs = (peakPlacedCount / CHAIN_ABSORPTION_LEGS_PER_SEC) * 1000;
+  return Math.max(PLACEMENT_PRESUMED_LOST_FLOOR_MS, expectedDrainMs * LOST_FACTOR);
+}
 
 export interface BatchFillerOptions {
   batches: BatchStore;
@@ -102,6 +206,15 @@ export class BatchFiller {
    * boot prunes: a process that was down for days should clear its backlog of expired
    * rows immediately, and one extra indexed DELETE at startup costs nothing. */
   private lastPruneMs = 0;
+  /** High-water mark of the placed backlog, in legs, for as long as one exists — the input
+   * to {@link presumedLostThresholdMs}. Reset to 0 by a tick that finds nothing placed, so
+   * a later small batch is not judged against a long-finished large one. */
+  private peakPlaced = 0;
+  /** Consecutive failed offers per `${batchId}:${index}`, surviving ACROSS ticks (unlike
+   * the per-tick target strikes) because a poisoned row is re-read every tick. Entries
+   * appear only for items that have failed, are deleted on success, and the whole map is
+   * cleared by the hourly prune. See {@link ITEM_STRIKES}. */
+  private readonly itemStrikes = new Map<string, number>();
 
   constructor(opts: BatchFillerOptions) {
     this.batches = opts.batches;
@@ -230,12 +343,20 @@ export class BatchFiller {
       // (an unparseable `expires_at`, a race with an in-flight append) must
       // still never be offered to a node. Checked before any headroom is spent.
       if (isExpired(item.cmd, nowSeconds)) continue;
+      // A row every node keeps rejecting is the SUSPECT, so it is skipped without
+      // charging a strike to any target — otherwise a FIFO head of such rows stands the
+      // whole fleet down and starves the queue behind it. See ITEM_STRIKES.
+      const itemKey = `${batchId}:${item.index}`;
+      if ((this.itemStrikes.get(itemKey) ?? 0) >= ITEM_STRIKES) continue;
       const eligible = currentTargets.filter(
         (t) =>
           (headroom.get(t.id) ?? 0) > 0 &&
           (strikes.get(t.id) ?? 0) < TARGET_STRIKES_PER_TICK,
       );
-      if (eligible.length === 0) continue;
+      // Every target is out of headroom or struck out, and neither can recover within this
+      // tick (headroom only falls, strikes only rise), so nothing further can be placed —
+      // `break` rather than `continue`, because iterating the remaining rows is pure waste.
+      if (eligible.length === 0) break;
       // Re-placed items still avoid the target that already has them — unless it
       // is the only one left, which is what `preferred.length === 0` means here.
       const preferred = eligible.filter((t) => t.id !== item.targetId);
@@ -259,14 +380,18 @@ export class BatchFiller {
         // The pair itself still commits together: a crash between these two writes would
         // leave a placed item with no placement record, which nothing could reconcile.
         strikes.set(target.id, 0); // it answered — any earlier strike was the ITEM
+        this.itemStrikes.delete(itemKey); // and this item is plainly not poisoned
         withBroadcastTransaction(() => {
           this.batches.markPlaced(batchId, item.index, key, target.id);
           this.placements.record(key, [{ targetId: target.id, url: target.url, pool: target.pool }]);
         });
       } else {
         // Left queued and reconsidered next tick. One strike against this
-        // target; only a RUN of them stands it down (see `strikes`).
+        // target; only a RUN of them stands it down (see `strikes`). The ITEM is
+        // charged too, so a row no node will ever take eventually stops being offered
+        // instead of standing the fleet down forever (see ITEM_STRIKES).
         strikes.set(target.id, (strikes.get(target.id) ?? 0) + 1);
+        this.itemStrikes.set(itemKey, (this.itemStrikes.get(itemKey) ?? 0) + 1);
       }
     }
 
@@ -289,6 +414,13 @@ export class BatchFiller {
     // Nothing placed means nothing to reconcile, and an idle fleet is the steady state for
     // most ticks — so no transaction is opened at all, mirroring step 3's bounded read.
     const placed = this.batches.allPlacedAcrossBatches();
+    // Derived from the placed backlog rather than a constant — a 25,000-leg batch is
+    // entitled to ~14.2 h of waiting, a handful of legs to none of it — and from its
+    // HIGH-WATER mark rather than its current size, so the threshold cannot shrink into
+    // the ages it already justified as the batch drains. Nothing placed means the system
+    // drained, so the mark starts fresh for whatever comes next.
+    this.peakPlaced = placed.length === 0 ? 0 : Math.max(this.peakPlaced, placed.length);
+    const presumedLostMs = presumedLostThresholdMs(this.peakPlaced);
     if (placed.length > 0) {
       withBroadcastTransaction(() => {
         for (const { batchId, item } of placed) {
@@ -299,8 +431,7 @@ export class BatchFiller {
             item.targetId === undefined ||
             !currentTargetIds.has(item.targetId) ||
             (mempoolKey?.status === "piling-up" &&
-              nowMs - new Date(mempoolKey.placedAt).getTime() >=
-                PLACEMENT_PRESUMED_LOST_MS)
+              nowMs - new Date(mempoolKey.placedAt).getTime() >= presumedLostMs)
           ) {
             this.batches.requeue(batchId, item.index);
           }
@@ -314,6 +445,9 @@ export class BatchFiller {
       this.lastPruneMs = nowMs;
       this.batches.prune(nowMs);
       this.placements.prune(nowMs);
+      // A skipped item is deferred, never abandoned: clearing the strikes here retries a
+      // poisoned row hourly instead of every tick, and keeps the map from growing.
+      this.itemStrikes.clear();
     }
   }
 

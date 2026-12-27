@@ -5,6 +5,7 @@ import {
   withBroadcastTransaction,
   BATCH_SUMMARY_RETENTION_MS,
   ABANDONED_BATCH_TTL_MS,
+  MAX_CHAIN_TTL_SECONDS,
   type BroadcastDb,
 } from "./db.js";
 import { expiryOf } from "./ttl.js";
@@ -14,11 +15,25 @@ export type BatchItemState = "queued" | "placed" | "mined" | "expired-undelivere
 /**
  * Maximum legs in ONE batch, counting every chunk ever appended to it.
  *
- * Derived, not chosen. Chain 0 absorbs ~0.49 legs/sec at the step-12 gas profile — the
- * conservative of the two measured figures (see {@link CHAIN_ABSORPTION_LEGS_PER_SEC}) —
- * so 25,000 legs drain in ~14.2 h against chainweb's hard 172,800 s (48 h) TTL ceiling:
- * **30 % of the budget, a 3.4x margin** for congestion, a slow node, or a gas profile worse
- * than measured. It also sits under the fleet's aggregate mempool capacity (8 x 10,000).
+ * Derived, not chosen, and stated here as the arithmetic ADMISSION ACTUALLY PERFORMS so a
+ * partner can recompute it rather than re-guess (design acceptance criterion 8).
+ *
+ * Chain 0 absorbs ~0.49 legs/sec at the step-12 gas profile — the conservative of the two
+ * measured figures (see {@link CHAIN_ABSORPTION_LEGS_PER_SEC}) — so 25,000 legs drain in
+ * 51,021 s (~14.2 h). Admission does not stop there: it reserves the recovery window a lost
+ * leg needs, `drain x (1 + LOST_FACTOR)`, so the figure it enforces is
+ *
+ *     (25,000 / 0.49) * 2.5 = 127,551 s  —  74 % of chainweb's 172,800 s (48 h) ceiling,
+ *                                           a 1.35x margin.
+ *
+ * Practical consequence for a caller: **a full 25,000-leg batch needs a TTL of at least
+ * 127,552 s** (the ceiling of 127,551.02; 127,551 is itself refused, by 0.02 s). A batch
+ * signed with the bare 51,021 s drain figure is refused.
+ *
+ * The cap also sits under the fleet's aggregate mempool capacity (8 x 10,000). And it is
+ * well inside the global ceiling: the largest batch ANY TTL could satisfy is **33,868** legs
+ * (33,869 would need 172,801.02 s, one second past what chainweb admits), which is why
+ * 100,000 legs must be sequential waves rather than one batch — see below.
  *
  * The number that matters more is the one just above it: at **85,000 legs the drain EQUALS
  * the TTL ceiling**, so such a batch is undeliverable by any gateway — its last legs expire
@@ -51,6 +66,35 @@ export const MAX_BATCH_ITEMS = 25_000;
  */
 export const CHAIN_ABSORPTION_LEGS_PER_SEC = 0.49;
 
+/**
+ * How much longer than a backlog's own expected drain a placed leg must be silent before
+ * `BatchFiller` presumes it lost and requeues it.
+ *
+ * It lives here, beside {@link CHAIN_ABSORPTION_LEGS_PER_SEC}, because it is a property of
+ * the same physical model and it now appears on BOTH sides of one inequality:
+ *
+ *  - the filler convicts a lost leg at `drain x LOST_FACTOR`, then needs up to a further
+ *    `drain x 1.0` to re-place and mine it;
+ *  - so admission ({@link BatchStore.append}, {@link BatchStore.finalize}) must reserve
+ *    `drain x (1 + LOST_FACTOR)` of TTL, or a batch is admitted with no recovery window at
+ *    all and a silently-truncated leg is convicted only after its deadline has passed —
+ *    while sitting in `placed`, where `sweepExpired` never looks.
+ *
+ * Two copies of this number could drift apart and break that coupling silently, which is
+ * also why `MAX_BATCH_ITEMS` is not independently tunable:
+ *
+ *     (MAX_BATCH_ITEMS / CHAIN_ABSORPTION_LEGS_PER_SEC) * (1 + LOST_FACTOR) < MAX_CHAIN_TTL_SECONDS
+ *     (25,000 / 0.49) * 2.5 = 127,551 s  <  172,800 s   (~12.6 h spare)
+ *
+ * At 50,000 legs the same arithmetic gives 70.8 h, past the ceiling: a lost leg could never
+ * be recovered in time. See docs/work/batch-scale-limits/design.md, "The cap and the
+ * recovery factor are coupled".
+ *
+ * 1.5x itself is the filler's margin for a slow node, a congested chain or a gas profile
+ * worse than measured, while still convicting a leg that has gone genuinely missing.
+ */
+export const LOST_FACTOR = 1.5;
+
 export interface BatchItem {
   index: number;
   /** Raw signed command. Cleared (`undefined`) once `mined` or `expired-undelivered`. */
@@ -75,7 +119,11 @@ export type BatchRefusalReason =
   | "already-finalized"
   | "over-capacity"
   | "count-mismatch"
-  | "ttl-infeasible";
+  | "ttl-infeasible"
+  | "ttl-infeasible-on-append"
+  | "legs-already-expired"
+  | "legs-unreadable-ttl"
+  | "legs-expiry-too-far";
 
 /** A refused mutation: the operator-facing prose plus its machine-readable cause. */
 export interface BatchRefused {
@@ -132,6 +180,103 @@ export const QUEUED_ACROSS_BATCHES_SQL =
   " WHERE batch_items.state = 'queued'" +
   " ORDER BY batch_items.seq LIMIT ?";
 
+/** How many already-expired indices a refusal lists before summarising the rest. */
+const MAX_LISTED_EXPIRED_INDICES = 10;
+
+/**
+ * The index list a per-leg refusal quotes: chunk-relative, capped at
+ * {@link MAX_LISTED_EXPIRED_INDICES}, and summarised past the cap so a wholly-bad chunk
+ * cannot emit a thousand-index message.
+ *
+ * One renderer for every per-leg refusal, so the two cannot drift into quoting indices in
+ * different shapes — a caller reads exactly one format.
+ */
+function renderIndexList(indices: number[]): string {
+  const listed = indices.slice(0, MAX_LISTED_EXPIRED_INDICES).join(", ");
+  const remainder = indices.length - MAX_LISTED_EXPIRED_INDICES;
+  return remainder > 0 ? `${listed} ... and ${remainder} more` : listed;
+}
+
+/**
+ * The positions **within `items`** of legs whose own TTL cannot be read at all — no
+ * parseable numeric `meta.creationTime`/`meta.ttl`, so {@link expiryOf} yields `null`.
+ */
+function unreadableTtlLegIndices(items: Array<{ cmd: unknown }>): number[] {
+  const unreadable: number[] = [];
+  for (const [index, { cmd }] of items.entries()) {
+    if (expiryOf(cmd) === null) unreadable.push(index);
+  }
+  return unreadable;
+}
+
+/**
+ * The positions **within `items`** of legs whose deadline is further out than any chain will
+ * admit (`expiry - now > MAX_CHAIN_TTL_SECONDS`).
+ *
+ * The mirror image of an unreadable TTL, with the same accidental cause: a `meta.creationTime`
+ * in MILLISECONDS (`Date.now()` rather than `Date.now() / 1000`) yields an expiry around
+ * 1.8e12, which is neither null nor past. Such a leg clears both other per-leg doors, makes
+ * the drain shortfall hugely negative at any batch size, is never swept, is rejected by every
+ * node it is offered to, and sits queued inflating every other consumer's projection until
+ * the 7-day abandoned-batch prune.
+ */
+function expiryBeyondCeilingIndices(items: Array<{ cmd: unknown }>, nowSeconds: number): number[] {
+  const tooFar: number[] = [];
+  for (const [index, { cmd }] of items.entries()) {
+    const expiry = expiryOf(cmd);
+    if (expiry !== null && expiry - nowSeconds > MAX_CHAIN_TTL_SECONDS) tooFar.push(index);
+  }
+  return tooFar;
+}
+
+/**
+ * The positions **within `items`** of legs whose own deadline has already passed.
+ *
+ * Per-leg, deliberately: a single lapsed leg among a thousand is one caller error, not a
+ * verdict on the chunk. Taking `MIN(expiry)` across the chunk instead would drag the
+ * deadline into the past and refuse all thousand — the same failure class as the v3.4.1
+ * regression in which one rejected transaction stood down a healthy node.
+ *
+ * Indices are chunk-relative because that is the only numbering the caller has: it sees its
+ * own `cmds` array, never the batch's index space.
+ */
+function expiredLegIndices(items: Array<{ cmd: unknown }>, nowSeconds: number): number[] {
+  const expired: number[] = [];
+  for (const [index, { cmd }] of items.entries()) {
+    const expiry = expiryOf(cmd);
+    // Strictly past, matching `sweepExpired`'s `expires_at < ?` and `ttl.ts`'s `isExpired`.
+    // Those two document the boundary second as NOT expired, on purpose — the chain is the
+    // final arbiter. A door at `<=` would refuse a leg whose identical stored twin is kept
+    // and offered, which is the sort of disagreement nobody finds until it matters.
+    if (expiry !== null && expiry < nowSeconds) expired.push(index);
+  }
+  return expired;
+}
+
+/**
+ * The earliest **still-live** expiry among `items`' own signed TTLs (`> afterSeconds`), or
+ * `null` when none of them has a parseable, future `meta.creationTime`/`meta.ttl`.
+ *
+ * The chunk arriving at `append` may carry the earliest deadline in the whole batch, and it
+ * is not in the table yet, so `MIN(expires_at)` over the stored rows cannot see it. NULLs are
+ * skipped on this side exactly as SQL's `MIN` skips them on the other: an unknown deadline
+ * never sets the deadline, and an all-unknown chunk contributes none at all.
+ *
+ * Already-lapsed legs are skipped because {@link BatchStore.append} has already refused any
+ * chunk containing one, by index. A past deadline is not a deadline a drain projection can
+ * act on: it would turn every stale leg into a verdict about the backlog.
+ */
+function earliestLiveExpiryOf(items: Array<{ cmd: unknown }>, afterSeconds: number): number | null {
+  let earliest: number | null = null;
+  for (const { cmd } of items) {
+    const expiry = expiryOf(cmd);
+    if (expiry !== null && expiry > afterSeconds && (earliest === null || expiry < earliest)) {
+      earliest = expiry;
+    }
+  }
+  return earliest;
+}
+
 function toItem(row: ItemRow): BatchItem {
   return {
     index: row.idx,
@@ -141,6 +286,56 @@ function toItem(row: ItemRow): BatchItem {
     requestKey: row.request_key ?? undefined,
     targetId: row.target_id ?? undefined,
   };
+}
+
+/** One drain projection, as arithmetic: no database, so it can be asked twice per call. */
+function projectDrain(
+  count: number,
+  ahead: number,
+  deadline: number | null,
+  nowSeconds: number,
+):
+  | { projected: number; requiredDrainSeconds: number; requiredWithRecoverySeconds: number; shortfall: number }
+  | undefined {
+  if (deadline === null || count === 0) return undefined;
+  const projected = count + ahead;
+  const requiredDrainSeconds = projected / CHAIN_ABSORPTION_LEGS_PER_SEC;
+  const requiredWithRecoverySeconds = requiredDrainSeconds * (1 + LOST_FACTOR);
+  const shortfall = nowSeconds + requiredWithRecoverySeconds - deadline;
+  // `<= 0`: exactly enough is enough. The reserve is already the pessimistic case.
+  if (shortfall <= 0) return undefined;
+  return { projected, requiredDrainSeconds, requiredWithRecoverySeconds, shortfall };
+}
+
+/**
+ * How long the legs already ahead are expected to take to clear, rendered for a human.
+ *
+ * An ESTIMATE from the absorption rate, never a promise: the backlog can grow while a caller
+ * waits, and **nothing reserves their place in line**. That is a real fairness gap — one
+ * consumer sitting at {@link MAX_BATCH_ITEMS} can refuse every other consumer of a shared
+ * gateway for hours, and they can neither see nor influence the work ahead of them. Pythia
+ * has no tenant model to fix it with (one key gates the surface; consumers are resolved for
+ * metering, never for quota), so this release states the wait honestly rather than pretending
+ * it is bounded. The alternative it replaces is worse: those legs used to be accepted and
+ * then silently expire undelivered.
+ */
+function renderExpectedWait(ahead: number): string {
+  const seconds = Math.ceil(ahead / CHAIN_ABSORPTION_LEGS_PER_SEC);
+  return `roughly ${seconds} s (${(seconds / 3600).toFixed(1)} h) at ${CHAIN_ABSORPTION_LEGS_PER_SEC} legs/sec`;
+}
+
+/**
+ * The largest number of ADDITIONAL legs that still fits before `deadline`, given what this
+ * batch already holds and what is queued ahead of it. Negative when not even one fits.
+ */
+function largestAdditionalChunk(
+  deadline: number,
+  nowSeconds: number,
+  stored: number,
+  ahead: number,
+): number {
+  const budget = ((deadline - nowSeconds) * CHAIN_ABSORPTION_LEGS_PER_SEC) / (1 + LOST_FACTOR);
+  return Math.floor(budget) - stored - ahead;
 }
 
 /**
@@ -168,10 +363,14 @@ function toItem(row: ItemRow): BatchItem {
 export class BatchStore {
   private readonly filePath: string;
   /**
-   * Epoch milliseconds, injectable. Only {@link finalize}'s feasibility check reads it —
-   * every other time-dependent method (`sweepExpired`, `prune`) takes its instant as a
-   * parameter, but `finalize`'s signature is the caller's contract, so the clock comes in
-   * through the constructor instead of being hard-wired to `Date.now()`.
+   * Epoch milliseconds, injectable. Read by every write whose own signature cannot carry an
+   * instant: {@link create} (which stamps `created_at`, the input to `prune`'s abandonment
+   * rule), {@link append}'s three per-leg doors and its drain projection, and
+   * {@link finalize}'s feasibility check. `sweepExpired` and `prune` still take their
+   * instant as a parameter, because their callers have one to give.
+   *
+   * These must agree: a store whose clock is offset from real time would otherwise stamp
+   * `created_at` from one timeline and judge expiry from another.
    */
   private readonly now: () => number;
 
@@ -192,12 +391,25 @@ export class BatchStore {
     return getBroadcastDb(this.filePath);
   }
 
+  /**
+   * The injected clock in whole epoch SECONDS, floored.
+   *
+   * Floored because `expires_at` is whole seconds and `batchFiller` floors too: an unfloored
+   * fractional "now" makes the boundary second compare differently here than in the sweep.
+   */
+  private nowSeconds(): number {
+    return Math.floor(this.now() / 1000);
+  }
+
   /** Register a new, empty, unfinalized batch for a chain; returns its batchId. */
   create(chainId: number): string {
     const batchId = randomUUID();
     this.db
       .prepare("INSERT INTO batches (batch_id, chain_id, created_at) VALUES (?, ?, ?)")
-      .run(batchId, chainId, Date.now());
+      // The injected clock, not `Date.now()`: `prune()` judges abandonment by comparing
+      // `created_at` against the instant IT is given, so a store whose clock is offset from
+      // real time would otherwise retire batches it had only just created.
+      .run(batchId, chainId, this.now());
     return batchId;
   }
 
@@ -231,17 +443,25 @@ export class BatchStore {
     return this.db
       .prepare(
         "SELECT COUNT(*) FROM batch_items" +
-          " WHERE state IN ('queued', 'placed') AND batch_id != ?",
+          " JOIN batches ON batches.batch_id = batch_items.batch_id" +
+          " WHERE batch_items.state IN ('queued', 'placed')" +
+          "   AND batch_items.batch_id != ?" +
+          "   AND batches.chain_id = (SELECT chain_id FROM batches WHERE batch_id = ?)",
       )
       .pluck()
-      .get(batchId) as number;
+      .get(batchId, batchId) as number;
   }
 
   /**
    * Append a chunk of items to a batch. Refuses (appending nothing) for an
    * unknown batchId, a batch that's already finalized — chunked ingestion
    * stops accepting more the moment the caller has said "that's everything" —
-   * or a chunk that would take the batch past {@link MAX_BATCH_ITEMS}.
+   * a chunk that would take the batch past {@link MAX_BATCH_ITEMS}, a chunk carrying legs
+   * whose TTL cannot be read ({@link unreadableTtlRefusal}) or that expire beyond the
+   * chain's own TTL ceiling ({@link expiryBeyondCeilingRefusal}), a chunk carrying legs that
+   * have already expired ({@link alreadyExpiredRefusal}, which names them by index),
+   * or a chunk the backlog ahead cannot deliver before it expires
+   * ({@link appendInfeasibility}).
    *
    * The total cap lives here rather than only in the route because it is an
    * invariant of the batch, not of one HTTP request: the route sees a single
@@ -275,6 +495,26 @@ export class BatchStore {
           `signed when its turn comes — TTL starts at signing and cannot be extended.`,
       };
     }
+
+    // Deliberately AFTER the capacity check: when both apply, the cap is the actionable
+    // one (start a new batch) and it is the caller's 413, which must not be downgraded.
+    // Both checks sit after the capacity cap, which stays the caller's first (and 413)
+    // refusal when it applies. The per-leg expiry check runs before the projection so the
+    // projection only ever sees live legs: one lapsed leg is named, not blamed on the queue.
+    const nowSeconds = this.nowSeconds();
+    // Unreadable first: a leg with no readable deadline cannot be classified as expired or
+    // not, and the projection's deadline is only meaningful once every leg has one.
+    const unreadable = this.unreadableTtlRefusal(batchId, items);
+    if (unreadable) return unreadable;
+
+    const tooFar = this.expiryBeyondCeilingRefusal(batchId, items, nowSeconds);
+    if (tooFar) return tooFar;
+
+    const expiredLegs = this.alreadyExpiredRefusal(batchId, items, nowSeconds);
+    if (expiredLegs) return expiredLegs;
+
+    const infeasible = this.appendInfeasibility(batchId, items, nowSeconds);
+    if (infeasible) return infeasible;
 
     const insert = db.prepare(
       "INSERT INTO batch_items (batch_id, idx, cmd, reference_tag, state, expires_at)" +
@@ -352,42 +592,295 @@ export class BatchStore {
    * and finalizes normally. An unknown deadline is a separate known defect and must not be
    * silently converted into a finalize failure.
    */
-  private ttlInfeasibility(batchId: string): BatchRefused | undefined {
-    const own = this.db
+  /**
+   * This batch's undelivered legs (`queued` + `placed`) and the earliest deadline among the
+   * ones still live.
+   *
+   * The two halves are scoped differently on purpose. Every undelivered row counts toward
+   * the drain, because the filler still reads it. The **deadline** takes only rows with a
+   * future `expires_at`: a row whose deadline already passed is dead and belongs to
+   * `sweepExpired`, and letting it set the deadline would refuse healthy work with a
+   * verdict about a leg nothing can save. Rows with `expires_at IS NULL` set no deadline
+   * either, which is acceptance criterion 4.
+   */
+  private undeliveredInBatch(
+    batchId: string,
+    aliveAfterSeconds: number,
+  ): { n: number; deadline: number | null } {
+    return this.db
       .prepare(
-        "SELECT COUNT(*) AS n, MIN(expires_at) AS deadline FROM batch_items" +
-          " WHERE batch_id = ? AND state IN ('queued', 'placed')",
+        "SELECT COUNT(*) AS n, MIN(CASE WHEN expires_at > ? THEN expires_at END) AS deadline" +
+          " FROM batch_items WHERE batch_id = ? AND state IN ('queued', 'placed')",
       )
-      .get(batchId) as { n: number; deadline: number | null };
-    if (own.deadline === null || own.n === 0) return undefined;
+      .get(aliveAfterSeconds, batchId) as { n: number; deadline: number | null };
+  }
 
+  /**
+   * The one drain projection both refusal paths share: how far `count` legs attributed to
+   * `batchId`, queued behind everything else still undelivered, miss `deadline` by —
+   * or `undefined` when they make it (or when there is no deadline to miss).
+   *
+   * What is required is NOT the bare drain but `drain x (1 + LOST_FACTOR)`, because
+   * admission has to reserve the recovery window the rest of the system depends on: the
+   * filler convicts a lost leg at `drain x LOST_FACTOR`, and that leg then needs up to a
+   * full re-drain to be placed again and mined. Admitting on bare drain leaves batches with
+   * a recovery window of zero or less — a leg a node silently truncated is then convicted
+   * only AFTER its TTL has lapsed, and because it sits in `placed`, `sweepExpired` never
+   * reclaims it. This is the same inequality `MAX_BATCH_ITEMS` is derived from, finally
+   * enforced at the gate rather than assumed. See {@link LOST_FACTOR}.
+   *
+   * Factored out rather than written twice because `append` and `finalize` must agree to
+   * the second: if they could disagree, a chunk could be accepted by one and the completed
+   * batch refused by the other on identical facts.
+   */
+  private drainShortfall(
+    batchId: string,
+    count: number,
+    deadline: number | null,
+    nowSeconds: number,
+  ):
+    | {
+        ahead: number;
+        projected: number;
+        requiredDrainSeconds: number;
+        requiredWithRecoverySeconds: number;
+        shortfall: number;
+      }
+    | undefined {
     const ahead = this.undeliveredOutsideBatch(batchId);
-    const projected = own.n + ahead;
-    const requiredDrainSeconds = projected / CHAIN_ABSORPTION_LEGS_PER_SEC;
-    const nowSeconds = this.now() / 1000;
-    const shortfall = nowSeconds + requiredDrainSeconds - own.deadline;
-    if (shortfall <= 0) return undefined;
+    const projection = projectDrain(count, ahead, deadline, nowSeconds);
+    return projection === undefined ? undefined : { ahead, ...projection };
+  }
 
-    // Which lever the caller should pull depends on which side dominates the projection,
-    // so the message says it outright rather than leaving them to compare the numbers.
-    const diagnosis =
-      ahead > own.n
-        ? `The backlog AHEAD of this batch is the problem: ${ahead} of those ${projected} ` +
-          `legs belong to other batches, so this batch is deliverable on its own — wait ` +
-          `for the backlog to drain, then finalize it.`
-        : `This batch's own size is the problem: ${own.n} of those ${projected} legs are ` +
-          `its own. Re-sign it as smaller sequential waves, each signed when its turn ` +
-          `comes — TTL starts at signing and cannot be extended, so signing everything up ` +
-          `front burns the budget of every wave but the first.`;
+  /**
+   * Whether the legs in `items` provably cannot be delivered if accepted now — the same
+   * projection {@link ttlInfeasibility} runs at finalize, run at ingestion.
+   *
+   * It has to run here because `QUEUED_ACROSS_BATCHES_SQL` has no `finalized` filter: the
+   * filler drains `queued` rows from every batch, finalized or not, so **delivery begins at
+   * the first append**. A check that only runs at finalize announces a problem it has
+   * already allowed — up to {@link MAX_BATCH_ITEMS} legs are queued and being placed by
+   * then. Refusing at append #1 instead means zero legs enter the system.
+   *
+   * What it cannot see is the batch's eventual full size (unknowable mid-ingestion), and it
+   * does not guess: the case it catches is the one that actually bites at scale — the
+   * backlog ahead is already long enough that these legs cannot make it.
+   */
+  /**
+   * Whether this chunk carries legs whose TTL Pythia cannot read.
+   *
+   * Refused rather than stored, because accepting one is a promise with no mechanism behind
+   * it. A row with `expires_at IS NULL` cannot be swept (`sweepExpired` matches
+   * `expires_at IS NOT NULL`), cannot set a deadline for any drain projection, and can
+   * never be reported as expired-undelivered — so it sits queued, is offered to nodes
+   * forever, and is reclaimed only by the 7-day abandoned-batch prune.
+   *
+   * Worse, it is asymmetric: such a batch is immune to the feasibility check at any size
+   * while {@link undeliveredOutsideBatch} still counts it, so it inflates the projection
+   * that refuses every OTHER consumer of a shared gateway. That is reachable by accident —
+   * a client serialising `ttl` as the string `"3600"` produces it — so the door fails
+   * loudly instead of taking custody silently.
+   *
+   * **This is an APPEND-door check only.** `finalize` deliberately still accepts a batch
+   * whose stored rows all have `expires_at IS NULL` (design acceptance criterion 4): those
+   * rows predate this check or were written before an upgrade, and making finalize
+   * retroactive would strand them with no way to complete. Do not "tidy" the two to match.
+   */
+  private unreadableTtlRefusal(
+    batchId: string,
+    items: Array<{ cmd: unknown }>,
+  ): BatchRefused | undefined {
+    const unreadable = unreadableTtlLegIndices(items);
+    if (unreadable.length === 0) return undefined;
+
+    return {
+      reason: "legs-unreadable-ttl",
+      error:
+        `batch ${batchId} cannot accept this chunk: ${unreadable.length} of its ` +
+        `${items.length} legs carry a TTL Pythia cannot read. Unreadable legs are at ` +
+        `0-based index WITHIN THIS CHUNK's cmds array: ${renderIndexList(unreadable)}. ` +
+        `Nothing was appended: zero legs entered the system, the other ` +
+        `${items.length - unreadable.length} included. This is refused rather than stored ` +
+        `because a leg whose deadline cannot be read can never be swept, projected or ` +
+        `reported as expired — taking custody of it would be a promise with no mechanism ` +
+        `behind it, and such a batch inflates the drain projection that refuses other ` +
+        `callers while being immune to it itself. Check that meta.creationTime and meta.ttl ` +
+        `are NUMBERS in the serialised cmd, not strings ("3600" instead of 3600 is the ` +
+        `usual cause), then append the chunk again.`,
+    };
+  }
+
+  /**
+   * Whether this chunk carries legs whose deadline no chain would admit — see
+   * {@link expiryBeyondCeilingIndices} for why that is a unit bug, not a long TTL.
+   *
+   * Checked before the already-expired door because such a leg cannot be stale by
+   * construction (its deadline is in the far future), and before the projection because a
+   * deadline nothing can honour must not be allowed to make a projection look comfortable.
+   */
+  private expiryBeyondCeilingRefusal(
+    batchId: string,
+    items: Array<{ cmd: unknown }>,
+    nowSeconds: number,
+  ): BatchRefused | undefined {
+    const tooFar = expiryBeyondCeilingIndices(items, nowSeconds);
+    if (tooFar.length === 0) return undefined;
+
+    return {
+      reason: "legs-expiry-too-far",
+      error:
+        `batch ${batchId} cannot accept this chunk: ${tooFar.length} of its ${items.length} ` +
+        `legs expire further out than any chain will admit (more than ` +
+        `${MAX_CHAIN_TTL_SECONDS} s from now, chainweb's hard TTL ceiling). Those legs are ` +
+        `at 0-based index WITHIN THIS CHUNK's cmds array: ${renderIndexList(tooFar)}. ` +
+        `Nothing was appended: zero legs entered the system, the other ` +
+        `${items.length - tooFar.length} included. A node would reject every one of them ` +
+        `while Pythia held them queued forever — they can never expire, so the sweep never ` +
+        `reclaims them, and they inflate the drain projection that refuses other callers. ` +
+        `meta.creationTime must be epoch SECONDS, not milliseconds (Date.now() / 1000, not ` +
+        `Date.now() — that is the usual cause), then append the chunk again.`,
+    };
+  }
+
+  /**
+   * Whether this chunk carries legs that are already dead on arrival — a per-leg caller
+   * error, detectable exactly, so the refusal names the offending indices instead of
+   * condemning their siblings.
+   *
+   * Storing an already-expired leg is pointless work (it can only be swept and reported),
+   * so the chunk is still refused in full — but the caller can now re-sign the two legs
+   * that lapsed instead of rebuilding a thousand. The list is capped at
+   * {@link MAX_LISTED_EXPIRED_INDICES} so a wholly-stale chunk cannot emit a
+   * thousand-index message.
+   */
+  private alreadyExpiredRefusal(
+    batchId: string,
+    items: Array<{ cmd: unknown }>,
+    nowSeconds: number,
+  ): BatchRefused | undefined {
+    const expired = expiredLegIndices(items, nowSeconds);
+    if (expired.length === 0) return undefined;
+
+    const indices = renderIndexList(expired);
+
+    return {
+      reason: "legs-already-expired",
+      error:
+        `batch ${batchId} cannot accept this chunk: ${expired.length} of its ${items.length} ` +
+        `legs have ALREADY expired — their own deadline is in the past, so no gateway can ` +
+        `deliver them. Expired legs are at 0-based index WITHIN THIS CHUNK's cmds array: ` +
+        `${indices}. Nothing was appended: zero legs entered the system, the other ` +
+        `${items.length - expired.length} included. Rebuild and re-sign the expired legs ` +
+        `with a fresh TTL, then append the chunk again.`,
+    };
+  }
+
+  private appendInfeasibility(
+    batchId: string,
+    items: Array<{ cmd: unknown }>,
+    nowSeconds: number,
+  ): BatchRefused | undefined {
+    const stored = this.undeliveredInBatch(batchId, nowSeconds);
+    const incomingDeadline = earliestLiveExpiryOf(items, nowSeconds);
+    // Earliest of the two sides, each of which may legitimately have none.
+    const deadline =
+      stored.deadline === null
+        ? incomingDeadline
+        : incomingDeadline === null
+          ? stored.deadline
+          : Math.min(stored.deadline, incomingDeadline);
+
+    const projection = this.drainShortfall(batchId, stored.n + items.length, deadline, nowSeconds);
+    if (!projection) return undefined;
+    const { ahead, projected, requiredDrainSeconds, requiredWithRecoverySeconds, shortfall } =
+      projection;
+
+    // Which half is actually at fault decides the remedy, and "wait for the queue ahead" is
+    // false advice whenever there is no queue ahead — with `ahead === 0` the chunk's own
+    // volume is the ONLY problem and there is nothing to wait for.
+    const own = stored.n + items.length;
+    let remedy: string;
+    if (ahead > own) {
+      remedy =
+        `Re-chunking or retrying now cannot help — the chunk size is not the problem. ` +
+        `WAIT for the ${ahead} legs ahead to drain — ${renderExpectedWait(ahead)}, an ` +
+        `estimate and not a reservation — then sign and append this work, so it starts on ` +
+        `a full TTL budget.`;
+    } else {
+      const fits = largestAdditionalChunk(deadline as number, nowSeconds, stored.n, ahead);
+      remedy =
+        fits > 0
+          ? `The incoming volume is the problem, not the queue ahead: at most ${fits} more ` +
+            `legs fit before this deadline. Send that many, or re-sign these legs with a ` +
+            `longer TTL and append them as a later wave.`
+          : `The incoming volume is the problem, not the queue ahead: not even one more leg ` +
+            `fits before this deadline (${stored.n} already in this batch and ${ahead} ` +
+            `ahead consume the whole budget). Re-sign these legs with a longer TTL and ` +
+            `append them as a later wave.`;
+    }
+
+    return {
+      reason: "ttl-infeasible-on-append",
+      error:
+        `batch ${batchId} cannot accept these legs: they cannot be delivered before their ` +
+        `own earliest deadline. ${items.length} incoming legs + ${stored.n} already in this ` +
+        `batch + ${ahead} undelivered legs ahead = ${projected} legs projected, needing ` +
+        `${Math.ceil(requiredWithRecoverySeconds)} s (a ` +
+        `${Math.ceil(requiredDrainSeconds)} s drain at ${CHAIN_ABSORPTION_LEGS_PER_SEC} ` +
+        `legs/sec, x${1 + LOST_FACTOR} to reserve the window a lost leg needs to be ` +
+        `re-placed and mined), but the earliest expires_at among them is ` +
+        `${deadline as number} (epoch seconds) — ${Math.ceil(shortfall)} s too late. ` +
+        `Nothing was appended: zero legs entered the system. ${remedy}`,
+    };
+  }
+
+  private ttlInfeasibility(batchId: string): BatchRefused | undefined {
+    const nowSeconds = this.nowSeconds();
+    const own = this.undeliveredInBatch(batchId, nowSeconds);
+    const projection = this.drainShortfall(batchId, own.n, own.deadline, nowSeconds);
+    if (!projection) return undefined;
+    const { ahead, projected, requiredDrainSeconds, requiredWithRecoverySeconds, shortfall } =
+      projection;
+
+    // "Deliverable on its own" is a claim about a projection nobody ran, so run it: the
+    // same arithmetic with nothing ahead. Branching on `ahead > own.n` alone could tell a
+    // batch that is already infeasible by itself to wait, which is the one thing that
+    // cannot save it.
+    const alone = projectDrain(own.n, 0, own.deadline, nowSeconds);
+    const secondsLeft = Math.max(0, Math.floor((own.deadline as number) - nowSeconds));
+    let diagnosis: string;
+    if (alone !== undefined && ahead > 0) {
+      diagnosis =
+        `BOTH halves are infeasible: these ${own.n} legs need ` +
+        `${Math.ceil(alone.requiredWithRecoverySeconds)} s on their own and only ` +
+        `${secondsLeft} s remain before the deadline, and the ${ahead} legs ahead account ` +
+        `for the rest. Waiting cannot fix this half — re-sign as smaller sequential waves, ` +
+        `each signed when its turn comes.`;
+    } else if (alone === undefined) {
+      diagnosis =
+        `The backlog AHEAD of this batch is the problem: ${ahead} of those ${projected} ` +
+        `legs belong to other batches, and this batch IS deliverable on its own ` +
+        `(${Math.ceil((own.n / CHAIN_ABSORPTION_LEGS_PER_SEC) * (1 + LOST_FACTOR))} s ` +
+        `against ${secondsLeft} s remaining). Wait for the backlog to drain — ` +
+        `${renderExpectedWait(ahead)}, an estimate and not a reservation — then finalize.`;
+    } else {
+      diagnosis =
+        `This batch's own size is the problem: all ${own.n} of those ${projected} legs are ` +
+        `its own. Re-sign it as smaller sequential waves, each signed when its turn ` +
+        `comes — TTL starts at signing and cannot be extended, so signing everything up ` +
+        `front burns the budget of every wave but the first.`;
+    }
 
     return {
       reason: "ttl-infeasible",
       error:
         `batch ${batchId} cannot drain before its earliest leg expires: ${own.n} legs in ` +
         `this batch + ${ahead} undelivered legs ahead of it = ${projected} legs projected, ` +
-        `needing ${Math.round(requiredDrainSeconds)} s to drain at ` +
-        `${CHAIN_ABSORPTION_LEGS_PER_SEC} legs/sec, but this batch's earliest expires_at is ` +
-        `${own.deadline} (epoch seconds) — ${Math.round(shortfall)} s too late. ` +
+        `needing ${Math.ceil(requiredWithRecoverySeconds)} s (a ` +
+        `${Math.ceil(requiredDrainSeconds)} s drain at ${CHAIN_ABSORPTION_LEGS_PER_SEC} ` +
+        `legs/sec, x${1 + LOST_FACTOR} to reserve the window a lost leg needs to be ` +
+        `re-placed and mined), but this batch's earliest expires_at is ` +
+        `${own.deadline} (epoch seconds) — ${Math.ceil(shortfall)} s too late. ` +
         `Not finalized, so the batch can still be remediated. ${diagnosis}`,
     };
   }

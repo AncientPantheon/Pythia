@@ -9,6 +9,86 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.5.0] — 2026-12-28
+
+### Changed — batch delivery has a SPECIFIED, DERIVED upper limit instead of discovered ones
+
+Three releases running raised a number after something broke: v3.4.2 raised the append body cap
+after a 498-leg chunk was refused 1,494 times; v3.4.3 spread placement after a 10,000-leg fan
+was found landing entirely on one node. Both were right; neither answered "what is the largest
+batch this system can deliver?", so the next size up found the next wall.
+
+Full derivation in `docs/work/batch-scale-limits/design.md`.
+
+**THE LIMIT: `MAX_BATCH_ITEMS = 25,000` legs per batch. A 25,000-leg batch requires a signed
+TTL of at least 127,552 s (35.4 h). The largest batch any legal TTL can satisfy is 33,868.**
+
+Derived from two measured numbers, neither ours to move. Chain 0 absorbs ~0.73 legs/sec at the
+hub's step-0 gas profile and ~0.49 at step-12 (from the hub's instrumented evict: 753 legs in
+~30 min at 57% block fullness = 0.418/sec → 0.73 at full blocks; cross-checked against 2M gas /
+79k per leg at chainweb's ~30s cadence). A signed TTL cannot exceed 172,800 s and lives inside
+the signed payload where nobody can extend it.
+
+Drain scales with size; the TTL budget is constant. They cross at ~85,000 legs. **A
+100,000-leg single batch is undeliverable by any gateway** — trailing legs expire before the
+chain reaches them. Larger work must be sent as sequential waves, each SIGNED when its turn
+comes: TTL starts at signing, so signing 100,000 up front burns ~40 h of wave 4's 48 h budget
+before anyone offers it to a node.
+
+### Added — feasibility refusals, on append as well as finalize
+
+A cap derived from average gas is still an average: 20,000 legs signed with a 1-hour TTL are
+just as dead inside every limit. Pythia now projects from data it already stored:
+
+    projected = this batch + every undelivered leg ahead of it, ON THE SAME CHAIN
+    refuse if now + (projected / 0.49) * (1 + LOST_FACTOR) > the earliest live expires_at
+
+**Global on purpose** — a per-batch check is evaded by the workaround a cap pushes callers
+toward, splitting 100,000 into four concurrent 25,000-leg batches. **Chain-scoped**, because
+block gas is per chain; chain 1's backlog must not refuse chain 7's work. **On append**,
+because `QUEUED_ACROSS_BATCHES_SQL` has no `finalized` filter so delivery begins at the first
+append — a finalize-only check would announce a problem it had already permitted.
+
+The `(1 + LOST_FACTOR)` margin is not padding: it reserves the window a lost leg needs to be
+re-placed and mined. Admission previously required slack ≥ 0 while the filler will not convict
+a lost leg until 1.5 × drain — so a batch could be admitted with a negative recovery window and
+its silently-truncated legs convicted after their TTL had lapsed.
+
+Three new per-leg doors refuse a chunk and name the offending 0-based indices (capped at 10):
+`legs-unreadable-ttl`, `legs-expiry-too-far`, `legs-already-expired`. The first two are
+accidental-DoS vectors: a leg whose TTL cannot be read, or whose expiry is beyond the chain
+ceiling (`creationTime` in milliseconds), is immune to the feasibility check at any size while
+still counting toward the projection that refuses every other consumer.
+
+### Fixed — four delivery bugs that only appear at scale
+
+**A tick read the entire backlog** — up to 80,000 rows of ~4.2 KB signed commands, JSON-parsed,
+dialled sequentially: ~105 MB and ~17 min in one tick at 25,000 legs. `MAX_PLACEMENTS_PER_TICK
+= 500` now bounds the ROWS READ, so memory is flat at any backlog size.
+
+**The presumed-lost threshold was a fixed 30 minutes**, then briefly a function of the CURRENT
+placed count — which falls as legs mine while leg age rises. The two crossed: a 25,000-leg
+batch convicted all 10,000 remaining legs in a single tick at t = 8.5 h, then 4,000, then
+1,600. Now latched to a high-water mark that resets only when the system drains.
+
+**A poisoned queue head could stall delivery for 7 days.** Once every target is struck out,
+`eligible` cannot refill within a tick. The read is strict FIFO on `seq` and `requeue` does not
+change `seq`, so 3 × fleet-size permanently-failing rows stood the whole fleet down every tick
+and rows behind them were never read. A failed offer now costs the ITEM (`ITEM_STRIKES = 3`,
+cleared hourly) as well as the target.
+
+**Every refusal on this surface is now logged**, including mundane ones (`already-finalized`,
+`unknown-batch`, `count-mismatch`) that were not. Operators will see more `console.warn` lines
+than before; that is deliberate. Invisible refusals are what cost two hours on 2026-12-27.
+
+### Known limitation — no tenant fairness
+
+The projection is global and Pythia has no tenant model, so one consumer at the cap can refuse
+every other consumer for up to 35.4 h. This is not new contention — previously those legs were
+accepted and then silently expired undelivered, which is worse — but it is now a visible
+refusal. Refusals carry a concrete expected wait, stated as an estimate and explicitly not a
+reservation. A real fix is a product decision about tenancy, not a patch.
+
 ## [3.4.3] — 2026-12-27
 
 ### Fixed — a fresh batch landed entirely on ONE node, which caps real throughput at ~10k legs

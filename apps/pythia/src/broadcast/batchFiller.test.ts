@@ -120,18 +120,91 @@ function makeDrainableBatches(count: number, batchId = "b1"): { batches: BatchSt
         .slice(0, limit)
         .map((item) => ({ batchId, chainId: 0, item })),
     ),
-    allPlacedAcrossBatches: vi.fn(() => []),
+    // Derived from the same rows, like the real projection — so a test can observe how
+    // requeued legs compete with fresh ones for the next tick's budget.
+    allPlacedAcrossBatches: vi.fn(() =>
+      items.filter((it) => it.state === "placed").map((item) => ({ batchId, item })),
+    ),
     markExpired: vi.fn(),
-    markPlaced: vi.fn((_b: string, index: number) => {
+    // Records WHERE the leg landed, like the real mutator: step 5 requeues anything with
+    // no `targetId`, so a double that dropped it would recycle every leg it just placed.
+    markPlaced: vi.fn((_b: string, index: number, requestKey: string, targetId: string) => {
       const it = items[index];
-      if (it) it.state = "placed";
+      if (it) {
+        it.state = "placed";
+        it.requestKey = requestKey;
+        it.targetId = targetId;
+      }
     }),
-    markMined: vi.fn(),
-    requeue: vi.fn(),
+    markMined: vi.fn((_b: string, index: number) => {
+      const it = items[index];
+      if (it) it.state = "mined";
+    }),
+    // A real requeue: back to `queued` with its array (i.e. `seq`) position retained,
+    // exactly like the store's own UPDATE, which never touches `seq`.
+    requeue: vi.fn((_b: string, index: number) => {
+      const it = items[index];
+      if (it) it.state = "queued";
+    }),
     sweepExpired: vi.fn(() => 0),
     prune: vi.fn(() => 0),
   } as unknown as BatchStore;
   return { batches, items };
+}
+
+/** `count` placed legs that reconcile to NOTHING on their own: a live target, and no
+ * mempool key at all, so they neither mine nor requeue. They exist purely to give step 5
+ * the placed-backlog SIZE that the presumed-lost threshold is derived from. Indices start
+ * well past the subject legs' so the two never collide. */
+function inertPlacedBacklog(count: number, targetId: string, batchId = "b1"): PlacedEntry[] {
+  return Array.from({ length: count }, (_, i) => ({
+    batchId,
+    item: {
+      index: 1_000_000 + i,
+      cmd: undefined,
+      state: "placed",
+      requestKey: `rk-inert-${i}`,
+      targetId,
+    } as BatchItem,
+  }));
+}
+
+/** A `piling-up` mempool key placed `agoMs` before NOW — the input the presumed-lost
+ * threshold is compared against. */
+function pilingUpFor(requestKey: string, agoMs: number): MempoolKeyView {
+  return {
+    requestKey,
+    status: "piling-up",
+    targetId: "node-a",
+    url: "https://a",
+    pool: "upload",
+    placedAt: new Date(NOW_MS - agoMs).toISOString(),
+  };
+}
+
+/** `count` placed legs that each carry a REAL `piling-up` mempool key of age `ageMs` —
+ * the production shape, unlike `inertPlacedBacklog`: legs the fleet is holding and the
+ * observer can actually see. Returns the store entries and the snapshot keys that must be
+ * fed to the same tick, so a population can be made to straddle the threshold. */
+function placedPilingUp(
+  count: number,
+  ageMs: number,
+  startIndex: number,
+  targetId = "node-a",
+  batchId = "b1",
+): { entries: PlacedEntry[]; keys: MempoolKeyView[] } {
+  const entries: PlacedEntry[] = [];
+  const keys: MempoolKeyView[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const index = startIndex + i;
+    const requestKey = `rk-placed-${index}`;
+    entries.push({
+      batchId,
+      item: { index, cmd: undefined, state: "placed", requestKey, targetId } as BatchItem,
+    });
+    keys.push(pilingUpFor(requestKey, ageMs));
+  }
+  return { entries, keys };
 }
 
 /** Which item each `submitFn` call carried, by index — `notExpiredCmd()` returns a fresh
@@ -782,6 +855,337 @@ describe("BatchFiller", () => {
     await filler.tick();
 
     expect(batches.requeue).toHaveBeenCalledWith("b1", 0);
+  });
+
+  // THE SCALE DEFECT. `piling-up` only means "placed and not observed mined after 5
+  // minutes" — the NORMAL state of a leg waiting its turn in a mempool, not evidence of
+  // loss. A fixed 30-minute verdict is wrong by more than an order of magnitude at batch
+  // scale: 25,000 legs draining at CHAIN_ABSORPTION_LEGS_PER_SEC take ~14.2 HOURS, so
+  // every leg crosses 30 minutes while sitting perfectly healthily in a node's mempool.
+  // The whole batch is then requeued and re-offered, competing with fresh legs for the
+  // bounded per-tick budget, and a large batch never converges. v3.4.1 already raised this
+  // 5min -> 30min; the threshold has to come from the backlog, not from another raise.
+  it("does NOT requeue a leg piling-up for 45 minutes when the placed backlog is 25,000 legs (~14.2 h of legitimate drain)", async () => {
+    const subject: BatchItem = { index: 0, cmd: undefined, state: "placed", requestKey: "rk-subject", targetId: "node-a" };
+    const batches = makeBatches([], [
+      { batchId: "b1", item: subject },
+      ...inertPlacedBacklog(24_999, "node-a"),
+    ]);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys([pilingUpFor("rk-subject", 45 * 60_000)]) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    // 25,000 / 0.49 = 51,020 s = 14.17 h, x1.5 = ~21.3 h. 45 minutes is nowhere near it.
+    expect(callCount(batches.requeue)).toBe(0);
+  });
+
+  // The fix cannot be "never requeue": with a SMALL placed backlog there is no legitimate
+  // 14-hour wait to respect, so the floor still convicts a genuinely lost leg.
+  it("DOES requeue the same 45-minute piling-up leg when only 10 legs are placed", async () => {
+    const subject: BatchItem = { index: 0, cmd: undefined, state: "placed", requestKey: "rk-subject", targetId: "node-a" };
+    const batches = makeBatches([], [
+      { batchId: "b1", item: subject },
+      ...inertPlacedBacklog(9, "node-a"),
+    ]);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys([pilingUpFor("rk-subject", 45 * 60_000)]) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(batches.requeue).toHaveBeenCalledWith("b1", 0);
+    expect(callCount(batches.requeue)).toBe(1);
+  });
+
+  // ...and the derived threshold is a real bound, not infinity: past the backlog's OWN
+  // expected drain (with its 1.5x margin) a leg really has been lost, at any scale.
+  it("still requeues a leg at 25,000 placed once it is past the DERIVED threshold (~21.3 h), not merely the floor", async () => {
+    const subject: BatchItem = { index: 0, cmd: undefined, state: "placed", requestKey: "rk-subject", targetId: "node-a" };
+    const batches = makeBatches([], [
+      { batchId: "b1", item: subject },
+      ...inertPlacedBacklog(24_999, "node-a"),
+    ]);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      // 30 hours: past the ~21.3 h the 25,000-leg backlog can justify.
+      mempool: { snapshot: () => snapshotWithKeys([pilingUpFor("rk-subject", 30 * 3_600_000)]) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(batches.requeue).toHaveBeenCalledWith("b1", 0);
+  });
+
+  // At a tiny backlog the derived value is seconds, so the FLOOR governs and the verdict is
+  // exactly today's: 30 minutes, unchanged. Both sides of the boundary in one tick.
+  it("keeps the unchanged 30-minute floor verdict at a tiny placed backlog", async () => {
+    const justUnder: BatchItem = { index: 0, cmd: undefined, state: "placed", requestKey: "rk-29min", targetId: "node-a" };
+    const justOver: BatchItem = { index: 1, cmd: undefined, state: "placed", requestKey: "rk-31min", targetId: "node-a" };
+    const batches = makeBatches([], [
+      { batchId: "b1", item: justUnder },
+      { batchId: "b1", item: justOver },
+    ]);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: {
+        snapshot: () =>
+          snapshotWithKeys([
+            pilingUpFor("rk-29min", 29 * 60_000),
+            pilingUpFor("rk-31min", 31 * 60_000),
+          ]),
+      },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    // 2 placed legs derive a threshold of ~6 seconds, so only the floor can be doing this.
+    expect(batches.requeue).toHaveBeenCalledWith("b1", 1);
+    expect(callCount(batches.requeue)).toBe(1);
+  });
+
+  // THE CROSSING. `placed.length` falls monotonically through a drain (`markMined` deletes
+  // rows) while leg age rises, so a threshold derived from it SHRINKS toward the ages it
+  // already justified. For 25,000 legs at 0.49/sec: P(t) = 25,000 - 0.49t and
+  // threshold(t) = 3.0612 * P(t) seconds, which meet age ~ t at
+  // t = 3.0612 * 25,000 / (1 + LOST_FACTOR) = 30,612 s = 8.5 h, where 10,000 legs are
+  // still placed. At that ONE tick all 10,000 are piling-up and past the shrunken
+  // threshold, so all 10,000 healthy legs — 60 % of the way through a legitimate drain —
+  // are requeued at once and deliberately re-offered to a DIFFERENT node, duplicating each
+  // tx into a second mempool. The cascade repeats with ratio 1/(1 + LOST_FACTOR) = 0.4:
+  // 10,000, 4,000, 1,600, 640 — ~16,700 spurious round trips out of the 500/tick budget.
+  // The high-water mark is the whole defence, which is why it must not be "simplified" back.
+  it("does not convict a healthy cohort when the placed backlog SHRINKS below the ages it already justified", async () => {
+    const survivors = placedPilingUp(10_000, 9 * 3_600_000, 0); // 9 h old: past 8.5 h
+    let placedNow: PlacedEntry[] = [...survivors.entries, ...inertPlacedBacklog(15_000, "node-a")];
+    const batches = makeBatches([], []);
+    vi.mocked(batches.allPlacedAcrossBatches).mockImplementation(() => placedNow);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(survivors.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    // Tick 1 at 25,000 placed: the threshold is ~21.3 h, so 9 h is untouched.
+    await filler.tick();
+    expect(callCount(batches.requeue)).toBe(0);
+
+    // Tick 2 after 15,000 have mined away — the same legs, the same ages, a smaller
+    // backlog. The verdict the batch already earned must not be revoked.
+    placedNow = survivors.entries;
+    await filler.tick();
+    expect(callCount(batches.requeue)).toBe(0);
+
+    // Contrast, and the reason this is not luck: a filler that never SAW the 25,000
+    // derives 8.5 h from the 10,000 it can see and convicts every single one of them.
+    const freshBatches = makeBatches([], survivors.entries);
+    const freshFiller = new BatchFiller({
+      batches: freshBatches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(survivors.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+    await freshFiller.tick();
+    expect(callCount(freshBatches.requeue)).toBe(10_000);
+  });
+
+  // Latching FOREVER would be the mirror-image defect: a genuinely lost leg in a later
+  // 10-leg batch would never be recovered, because a long-finished 25,000-leg batch still
+  // set the verdict. An empty placed set means the system drained, so the mark resets.
+  it("resets the high-water mark once nothing is placed, so a later small batch is judged by the floor again", async () => {
+    const big = placedPilingUp(25_000, 45 * 60_000, 0);
+    const small = placedPilingUp(10, 45 * 60_000, 100_000);
+    let placedNow: PlacedEntry[] = big.entries;
+    let keysNow: MempoolKeyView[] = big.keys;
+    const batches = makeBatches([], []);
+    vi.mocked(batches.allPlacedAcrossBatches).mockImplementation(() => placedNow);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(keysNow) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick(); // 25,000 placed: ~21.3 h, so 45 minutes is nothing
+    expect(callCount(batches.requeue)).toBe(0);
+
+    placedNow = [];
+    keysNow = [];
+    await filler.tick(); // drained — the mark goes back to zero
+
+    placedNow = small.entries;
+    keysNow = small.keys;
+    await filler.tick();
+
+    // 10 placed legs justify ~31 s of waiting, so the floor governs and all 10 are lost.
+    expect(callCount(batches.requeue)).toBe(10);
+  });
+
+  // The crossover asserted directly, from both sides: 588 / 0.49 = 1,200 s of drain, and
+  // x LOST_FACTOR that is exactly PLACEMENT_PRESUMED_LOST_FLOOR_MS. So 588 is the last
+  // count whose verdict is still today's flat 30 minutes.
+  it("puts the floor/derived crossover at exactly 588 placed legs", async () => {
+    const subject = placedPilingUp(1, 30 * 60_000, 0); // aged exactly to the floor
+    const company = placedPilingUp(588, 6 * 60_000, 1); // young, so only the subject is at risk
+
+    const atFloor = makeBatches([], [...subject.entries, ...company.entries.slice(0, 587)]);
+    const fillerAtFloor = new BatchFiller({
+      batches: atFloor,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys([...subject.keys, ...company.keys.slice(0, 587)]) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await fillerAtFloor.tick();
+
+    // 588 placed -> threshold is exactly 1,800,000 ms, and the comparison is `>=`.
+    expect(atFloor.requeue).toHaveBeenCalledWith("b1", 0);
+    expect(callCount(atFloor.requeue)).toBe(1);
+
+    // One leg more and the backlog's own drain takes over: 589 / 0.49 x 1.5 = 1,803,061 ms,
+    // so the same 30-minute-old leg is no longer convicted.
+    const pastFloor = makeBatches([], [...subject.entries, ...company.entries]);
+    const fillerPastFloor = new BatchFiller({
+      batches: pastFloor,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys([...subject.keys, ...company.keys]) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await fillerPastFloor.tick();
+
+    expect(callCount(pastFloor.requeue)).toBe(0);
+  });
+
+  // A real population, not a count: every leg here has an observable piling-up key, and
+  // their ages straddle the threshold. The tick must split them exactly at it — not take
+  // the whole population, and not spare it.
+  it("requeues exactly the placed legs past the threshold when a real piling-up population straddles it", async () => {
+    // 1,000 placed: 1,000 / 0.49 = 2,041 s x 1.5 = ~51 min.
+    const past = placedPilingUp(400, 60 * 60_000, 0);
+    const within = placedPilingUp(600, 40 * 60_000, 1000);
+    const batches = makeBatches([], [...past.entries, ...within.entries]);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys([...past.keys, ...within.keys]) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(callCount(batches.requeue)).toBe(400);
+    // ...and they are the OLD cohort (indices 0-399), not an arbitrary 400.
+    const requeuedIndices = vi.mocked(batches.requeue).mock.calls.map((call) => call[1] as number);
+    expect(Math.max(...requeuedIndices)).toBeLessThan(400);
+  });
+
+  // TOTAL DELIVERY STALL. The queued read is strict FIFO (`ORDER BY seq`) and `requeue`
+  // never touches `seq`, so a permanently failing row keeps its head position forever. Each
+  // failure charges a strike to a TARGET, and once every target is struck out `eligible` is
+  // empty for the rest of the tick — headroom only falls and strikes only rise, so nothing
+  // can refill it. With a K-node fleet, 3K consecutively-failing head rows stand the whole
+  // fleet down, the tick places NOTHING, and the next tick reads the identical rows: the
+  // backlog behind them is never even read. Escape was only via the abandoned-batch prune —
+  // up to 7 DAYS of stalled delivery for every batch in the shared queue. It is reachable:
+  // a cmd with no parseable meta.creationTime/ttl gets `expires_at` NULL, so `sweepExpired`
+  // can never retire it and `isExpired` is false, and every node rejects it. The cure is
+  // that a failed offer must also cost the ITEM, not only the target.
+  it("does not let a POISONED QUEUE HEAD stall the fleet: the healthy rows behind it still get placed", async () => {
+    const { batches, items } = makeDrainableBatches(16);
+    const poisoned = (index: number): boolean => index < 6; // 3 x a 2-node fleet
+    const offers: number[] = [];
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async (_t, cmds) => {
+      const index = indexOfOfferedCmd(items, cmds[0]);
+      offers.push(index);
+      // Every node rejects these, every time — an unretirable leg, not a dead node.
+      return poisoned(index) ? { accepted: 0, keys: null } : { accepted: 1, keys: [`rk-${index}`] };
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => fleetOf(2),
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    const placedPerTick: number[] = [];
+    for (let tick = 0; tick < 5; tick += 1) {
+      const before = callCount(batches.markPlaced);
+      await filler.tick();
+      placedPerTick.push(callCount(batches.markPlaced) - before);
+    }
+
+    // The first four ticks are spent charging item strikes — four rather than three because
+    // the boot prune at the end of tick 1 deliberately clears the strike map — and each of
+    // them stands both nodes down at row 6. On the fifth the head is skipped as the suspect
+    // it is, costing no target a strike, and all ten healthy rows behind it land.
+    expect(placedPerTick).toEqual([0, 0, 0, 0, 10]);
+    // 6 poisoned rows x one offer per strike-charging tick, and then never again — rather
+    // than six offers a tick forever while the queue behind them starves.
+    expect(offers.filter((index) => poisoned(index))).toHaveLength(24);
+    expect(offers.filter((index) => !poisoned(index))).toHaveLength(10);
+  });
+
+  // Waiting time is only ONE of the three requeue conditions. A leg whose node has left the
+  // fleet, or that has no target at all, is genuinely STRANDED — nothing about a big
+  // backlog makes it more likely to mine, so those two must still fire immediately.
+  it("still requeues stranded legs immediately — no target, or a target gone from the fleet — however large the backlog", async () => {
+    const noTarget: BatchItem = { index: 0, cmd: undefined, state: "placed", requestKey: "rk-no-target" };
+    const goneTarget: BatchItem = { index: 1, cmd: undefined, state: "placed", requestKey: "rk-gone", targetId: "retired-node" };
+    const batches = makeBatches([], [
+      { batchId: "b1", item: noTarget },
+      { batchId: "b1", item: goneTarget },
+      ...inertPlacedBacklog(24_998, "node-a"),
+    ]);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      // Placed seconds ago: no waiting-time case to lean on, at any threshold.
+      mempool: { snapshot: () => snapshotWithKeys([pilingUpFor("rk-gone", 5_000)]) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(batches.requeue).toHaveBeenCalledWith("b1", 0);
+    expect(batches.requeue).toHaveBeenCalledWith("b1", 1);
+    expect(callCount(batches.requeue)).toBe(2);
   });
 
   it("does not re-offer a requeued item to its prior target when another target has headroom, but does when it's the only target available", async () => {

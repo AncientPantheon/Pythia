@@ -37,7 +37,19 @@ describe("place-and-record atomicity (real stores, real database)", () => {
     const batches = new BatchStore({ filePath: path() });
     const placements = new PlacementStore({ filePath: path() });
     const batchId = batches.create(0);
-    batches.append(batchId, [{ cmd: { signed: "bytes-1" } }]);
+    // The envelope carries NUMERIC meta.creationTime/meta.ttl because `append` now
+    // refuses a leg whose deadline it cannot read: an unreadable leg can never be
+    // swept, projected or reported as expired, and it would inflate the drain
+    // projection that refuses other callers while being immune to it itself.
+    // Nothing in this file asserts on cmd CONTENT — these tests are about write
+    // atomicity — so the payload is unchanged in spirit, only made ingestible.
+    const signedLeg = {
+      cmd: JSON.stringify({
+        signed: "bytes-1",
+        meta: { creationTime: Math.floor(Date.now() / 1000), ttl: 172_800 },
+      }),
+    };
+    batches.append(batchId, [{ cmd: signedLeg }]);
     return { batches, placements, batchId };
   }
 
