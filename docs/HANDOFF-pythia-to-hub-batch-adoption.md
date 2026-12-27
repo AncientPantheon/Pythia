@@ -71,8 +71,14 @@ and it would have hit your 753-leg workload directly.
   five calls. Please verify that explicitly — a key that expires mid-batch would
   otherwise fail `append` and strand a half-built batch.
 
-  Body limit on every route above: 1 MB (1048576). Over -> 413
-  {"error":"Request body too large"} — note NO "code" field on that one.
+  *** CORRECTED 2026-12-27 (v3.4.2) — THIS SECTION WAS WRONG AND IT CAUSED AN
+      OUTAGE. It said every route above was capped at 1 MB with a bare
+      {"error":"Request body too large"}. True at the time, and wrong by design:
+      a 498-leg append was rejected 1,494 times and a 753-leg evict hung for two
+      hours. As of v3.4.2 the batch lane has its OWN ceiling of 8 MiB and a hard
+      cap of 1000 cmds per append, and BOTH 413s name the observed value, the
+      limit and the remedy, with code "pythia_validation". The other relay routes
+      (send/broadcast/poll/read) remain at 1 MB with the bare message. ***
 
 ================================================================================
 3. DELIVERY THROUGHPUT — the decisive answer, and it is not what you asked about
@@ -228,11 +234,14 @@ and it would have hit your 753-leg workload directly.
 ================================================================================
 6. WHAT TO SET DIFFERENTLY FROM 0.37.0 DEFAULTS
 ================================================================================
-  chunkSize 1000 -> verify against your real leg size, then keep or drop to 500.
-      1000 x ~450B = ~450KB, comfortably under 1 MB. But if an eviction leg
-      serialises above ~1KB, 1000 exceeds the limit and append 413s. Compute it
-      from a measured leg rather than assuming. 500 costs one extra round-trip and
-      removes the question.
+  chunkSize 1000 -> SAFE as of v3.4.2. Previously this entry read
+      "1000 x ~450B = ~450KB, comfortably under 1 MB". THE 450B WAS INVENTED and
+      it is ~9x too small: a real signed {cmd,hash,sigs} envelope is 4,244 bytes
+      (measured). 1000 legs is therefore ~4.05 MiB, which the then-1 MB cap
+      rejected — this single wrong number is what stalled the 2026-12-27 evict.
+      v3.4.2 raises the batch ceiling to 8 MiB and caps appends at 1000 cmds,
+      chosen to EQUAL khronoton's default so the default is always valid.
+      Against a pre-3.4.2 Pythia, pass chunkSize: 100 explicitly.
 
   broadcast/batch cut at 50 -> KEEP. It is well chosen, for a better reason than
       size: below the cut, broadcast's parallel multi-cmd shards are a real latency
