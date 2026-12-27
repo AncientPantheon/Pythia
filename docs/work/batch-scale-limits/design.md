@@ -204,6 +204,42 @@ At 753 placed legs the threshold is ~38 min; at 25,000 it is ~21 h, correctly lo
 behaviour is preserved. The two target-based requeue conditions (`targetId` absent, or the
 target has left the fleet) are unaffected — a stranded leg has nothing to do with waiting time.
 
+## Three corrections the adversarial review forced
+
+All three were found by review, not by the tests, and two of them were defects in this
+design rather than in its implementation.
+
+**The derived threshold must not shrink (my error).** First draft derived it from the CURRENT
+placed count. That count falls as legs mine while leg age rises, so the two cross: for a
+25,000-leg batch, `P(t) = 25000 - 0.49t` and `threshold(t) = 3.0612 * P(t)` meet at
+t = 8.5 h with P = 10,000 — convicting all 10,000 remaining legs in a single tick, then 4,000,
+then 1,600, decaying by `1/(1 + LOST_FACTOR)` to roughly 16,700 spurious re-offers per batch.
+It converged, which is why it looked fine; it converged to two thirds of the batch wasted.
+The threshold is now latched to a high-water mark that resets only when the system fully
+drains.
+
+**A poisoned queue head could stall delivery for 7 days (pre-existing).** Once every target is
+struck out, `eligible` cannot refill within a tick — headroom only falls and strikes only
+rise. The read is strict FIFO on `seq` and `requeue` does not change `seq`, so permanently
+failing rows keep their head position: 3 x fleet-size such rows stand the whole fleet down
+every tick, forever, and rows behind them are never read. Reachable with legs whose
+`meta.ttl` will not parse — `expires_at` is NULL so the sweep cannot retire them, `isExpired`
+returns false so they are offered, and every node rejects them. Escape was only via the
+7-day abandoned-batch prune. A failed offer now costs the ITEM (`ITEM_STRIKES = 3`,
+cleared hourly by the prune) as well as the target.
+
+**Admission must reserve the recovery window conviction depends on.** `finalize` admitted at
+slack >= 0 while the filler will not convict a lost leg until `1.5 x drain`, after which the
+leg needs another `1.0 x drain` to re-place and mine. A 5,000-leg batch expiring at
+`now + 11,000 s` was admitted with 796 s to spare and its silently-truncated legs convicted
+4,306 s AFTER their TTL had lapsed. Admission now requires
+`now + drain * (1 + LOST_FACTOR) <= deadline` — which is simply the coupling inequality
+already stated above, finally enforced where it is decided.
+
+Consequence worth stating: `LOST_FACTOR` now appears on both sides of one inequality, so it
+has exactly ONE definition (`batchStore.ts`) and `batchFiller.ts` imports it. Two copies
+drifting apart would break the coupling silently, with no test able to notice.
+
 ## Acceptance criteria
 
 1. `append` refuses to take a batch past `MAX_BATCH_ITEMS`, counting items ALREADY appended,
