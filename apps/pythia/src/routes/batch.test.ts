@@ -3,8 +3,8 @@ import { Hono } from "hono";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registerBatch } from "./batch.js";
-import { BatchStore, type BatchStatus } from "../broadcast/batchStore.js";
+import { registerBatch, MAX_APPEND_CMDS } from "./batch.js";
+import { BatchStore, MAX_BATCH_ITEMS, type BatchStatus } from "../broadcast/batchStore.js";
 
 let dir: string;
 const path = () => join(dir, "batches.json");
@@ -348,5 +348,149 @@ describe("batch append — capacity contract (2026-12-27 evict stall)", () => {
     expect(seen[0]).toContain("append");
     expect(seen[0]).toContain("1001");
     expect(seen[0]).toContain(batchId);
+  });
+});
+
+describe("batch append — the per-batch TOTAL cap (MAX_BATCH_ITEMS)", () => {
+  /** Fill `batchId` to `n` legs through the route, in the 1000-leg chunks a client sends. */
+  async function fillViaRoute(app: Hono, batchId: string, n: number): Promise<void> {
+    for (let sent = 0; sent < n; sent += MAX_APPEND_CMDS) {
+      const size = Math.min(MAX_APPEND_CMDS, n - sent);
+      const res = await post(app, `/stoachain/batch/${batchId}/append`, {
+        cmds: Array.from({ length: size }, (_, i) => ({ cmd: `leg-${sent + i}` })),
+      });
+      expect(res.status).toBe(200);
+    }
+  }
+
+  it("accepts 25,000 legs in legal chunks, then refuses the 25,001st with 413 naming the running total, the incoming count and the limit", async () => {
+    // Every chunk here is inside MAX_APPEND_CMDS, so the per-request cap never fires: the
+    // only thing that can refuse the 25,001st leg is the running total. 413 (not 400)
+    // because this is a capacity refusal — the same class as the per-chunk 413, and the
+    // only status that tells a client "smaller/later", not "malformed".
+    const store = new BatchStore({ filePath: path() });
+    const seen: string[] = [];
+    const app = new Hono();
+    registerBatch(app, { store, onRejected: (line) => seen.push(line) });
+    const { batchId } = (await (
+      await post(app, "/stoachain/batch", { chainId: 0 })
+    ).json()) as { batchId: string };
+
+    await fillViaRoute(app, batchId, MAX_BATCH_ITEMS);
+
+    const res = await post(app, `/stoachain/batch/${batchId}/append`, {
+      cmds: [{ cmd: "the-25001st" }],
+    });
+
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as { code?: string; error: string };
+    expect(body.code).toBe("pythia_validation");
+    expect(body.error).toContain("25000");
+    expect(body.error).toContain("1");
+    // A silent refusal is the 2026-12-27 defect: 1,494 of them were invisible.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain(batchId);
+    expect(seen[0]).toContain("413");
+    expect(seen[0]).toContain("25000");
+    // Refused means refused: the batch is still exactly at the cap.
+    const status = (await (await app.request(`/stoachain/batch/${batchId}`)).json()) as BatchStatus;
+    expect(status.queued).toBe(MAX_BATCH_ITEMS);
+  });
+
+  it("keeps the ordinary append refusals on 400/404 — the capacity 413 must not swallow them", async () => {
+    // The handler distinguishes causes by the store's `reason` discriminant, not by
+    // matching prose; this pins that the two non-capacity paths kept their status codes.
+    const store = new BatchStore({ filePath: path() });
+    const app = appWith(store);
+    const { batchId } = (await (await post(app, "/stoachain/batch", { chainId: 0 })).json()) as {
+      batchId: string;
+    };
+    await post(app, `/stoachain/batch/${batchId}/append`, { cmds: [{ cmd: "a" }] });
+    await post(app, `/stoachain/batch/${batchId}/finalize`, { totalExpected: 1 });
+
+    expect(
+      (await post(app, `/stoachain/batch/${batchId}/append`, { cmds: [{ cmd: "late" }] })).status,
+    ).toBe(400);
+    expect(
+      (await post(app, "/stoachain/batch/nope/append", { cmds: [{ cmd: "x" }] })).status,
+    ).toBe(404);
+  });
+});
+
+describe("batch finalize — the TTL feasibility refusal", () => {
+  /** The same fixed clock the store's own feasibility tests use. */
+  const NOW_MS = 1_800_000_000_000;
+  const NOW_SECONDS = NOW_MS / 1000;
+  /** A real signed-command shape carrying its own TTL, as the route receives it. */
+  const legExpiringIn = (seconds: number) => ({
+    cmd: JSON.stringify({ meta: { creationTime: NOW_SECONDS, ttl: seconds } }),
+  });
+
+  it("refuses an undeliverable batch with 400, records it, and leaves the batch UNfinalized so the caller can remediate", async () => {
+    // 1000 legs need 2041 s to drain at 0.49 legs/sec; these expire in 600 s. 400, not 413:
+    // the request is perfectly well-formed and no smaller chunk would help — the batch is
+    // physically undeliverable as signed, which is a validation failure about its content.
+    const store = new BatchStore({ filePath: path(), now: () => NOW_MS });
+    const seen: string[] = [];
+    const app = new Hono();
+    registerBatch(app, { store, onRejected: (line) => seen.push(line) });
+    const { batchId } = (await (
+      await post(app, "/stoachain/batch", { chainId: 0 })
+    ).json()) as { batchId: string };
+    await post(app, `/stoachain/batch/${batchId}/append`, {
+      cmds: Array.from({ length: 1000 }, () => legExpiringIn(600)),
+    });
+
+    const res = await post(app, `/stoachain/batch/${batchId}/finalize`, { totalExpected: 1000 });
+
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { code?: string; error: string };
+    expect(body.code).toBe("pythia_validation");
+    expect(body.error).toContain("1000"); // legs in this batch
+    expect(body.error).toContain("2041"); // seconds of drain required
+    expect(body.error).toContain(String(NOW_SECONDS + 600)); // the deadline it misses
+    expect(body.error).toContain("1441"); // by how much
+    // Invisible refusals are the 2026-12-27 defect; this one must leave a trace too.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain(batchId);
+    expect(seen[0]).toContain("400");
+    // Remediable: the items are untouched and the batch is still open, so the caller can
+    // re-sign with a longer TTL or deliver it as smaller waves.
+    const status = (await (await app.request(`/stoachain/batch/${batchId}`)).json()) as BatchStatus;
+    expect(status.finalized).toBe(false);
+    expect(status.total).toBeNull();
+    expect(status.queued).toBe(1000);
+  });
+
+  it("finalizes the same batch once its legs carry a deliverable TTL", async () => {
+    // The control: identical size and route, a 48 h TTL, accepted — so the 400 above is
+    // about feasibility, not about a thousand legs being too many.
+    const store = new BatchStore({ filePath: path(), now: () => NOW_MS });
+    const app = appWith(store);
+    const { batchId } = (await (
+      await post(app, "/stoachain/batch", { chainId: 0 })
+    ).json()) as { batchId: string };
+    await post(app, `/stoachain/batch/${batchId}/append`, {
+      cmds: Array.from({ length: 1000 }, () => legExpiringIn(172_800)),
+    });
+
+    const res = await post(app, `/stoachain/batch/${batchId}/finalize`, { totalExpected: 1000 });
+
+    expect(res.status).toBe(200);
+    expect((await res.json()) as { ok: boolean; total: number }).toEqual({ ok: true, total: 1000 });
+  });
+
+  it("keeps finalize's unknown-batch 404 and wrong-total 400 intact", async () => {
+    const store = new BatchStore({ filePath: path() });
+    const app = appWith(store);
+    const { batchId } = (await (
+      await post(app, "/stoachain/batch", { chainId: 0 })
+    ).json()) as { batchId: string };
+    await post(app, `/stoachain/batch/${batchId}/append`, { cmds: [{ cmd: "a" }] });
+
+    expect((await post(app, "/stoachain/batch/nope/finalize", { totalExpected: 1 })).status).toBe(404);
+    expect(
+      (await post(app, `/stoachain/batch/${batchId}/finalize`, { totalExpected: 9 })).status,
+    ).toBe(400);
   });
 });

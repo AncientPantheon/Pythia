@@ -12,6 +12,24 @@ import { isExpired } from "./ttl.js";
  * it rather than offering a node more than it can actually hold. */
 export const NODE_MEMPOOL_CAPACITY = 10_000;
 
+/**
+ * The most items one `tick()` may READ and place, whatever the backlog or the fleet's
+ * summed headroom (`docs/work/batch-scale-limits/design.md`, "Bounding per-tick work,
+ * independent of backlog size").
+ *
+ * Derivation, not a guess: placement's job is to keep the mempool stocked FASTER than the
+ * chain drains it, not to empty the queue instantly. Chain 0 consumes ~0.73 legs/sec —
+ * ~11 legs per 15s tick — so 500 per tick (~33 legs/sec) is a ~45x margin over the drain
+ * rate while bounding ONE tick to ~20s of sequential dialling and ~2 MB of parsed rows
+ * AT ANY BACKLOG SIZE. Unbounded, an 8-node fleet reads up to
+ * 8 x NODE_MEMPOOL_CAPACITY = 80,000 rows of ~4.2 KB signed command each: ~105 MB held
+ * and ~17 minutes of dialling in a single tick at 25,000 legs.
+ *
+ * The pacing costs nothing: stocking a full 25,000-leg batch takes 50 ticks (~12 min)
+ * against that batch's own ~14 h drain.
+ */
+export const MAX_PLACEMENTS_PER_TICK = 500;
+
 const DEFAULT_INTERVAL_MS = 15_000;
 
 /** Retention pruning is cheap and indexed, but at a 15s tick cadence it is still pointless
@@ -149,13 +167,19 @@ export class BatchFiller {
       }
     }
 
-    // Step 3: read only as many queued items as the fleet could possibly take
-    // this tick. Anything beyond the summed headroom would be read, parsed and
-    // dropped, every 15 seconds, for the whole life of the backlog; with no
-    // headroom anywhere there is nothing to read at all.
+    // Step 3: read only as many queued items as this tick could possibly place.
+    // Anything beyond the summed headroom would be read, parsed and dropped, every
+    // 15 seconds, for the whole life of the backlog; with no headroom anywhere there
+    // is nothing to read at all.
+    //
+    // MAX_PLACEMENTS_PER_TICK bounds it further, and bounds the READ rather than just
+    // the loop below deliberately: the rows are the memory cost (~4.2 KB of signed
+    // command each, JSON-parsed), so capping only how many get dialled would still
+    // materialize the fleet's whole 80,000-row headroom on every tick.
     const totalHeadroom = [...headroom.values()].reduce((sum, n) => sum + n, 0);
+    const readLimit = Math.min(totalHeadroom, MAX_PLACEMENTS_PER_TICK);
     const stillQueued: Array<{ batchId: string; chainId: number; item: BatchItem }> =
-      totalHeadroom > 0 ? this.batches.allQueuedAcrossBatches(totalHeadroom) : [];
+      totalHeadroom > 0 ? this.batches.allQueuedAcrossBatches(readLimit) : [];
 
     // Step 4: drip-feed those queued items onto targets with headroom, in
     // targets()'s own order, preferring a target other than the item's own

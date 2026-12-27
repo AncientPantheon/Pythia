@@ -191,7 +191,16 @@ export function registerBatch(app: Hono, deps: BatchRouteDeps): void {
 
     const result = deps.store.append(batchId, items);
     if ("error" in result) {
-      const status = deps.store.status(batchId) === undefined ? 404 : 400;
+      // A capacity refusal is a 413, exactly like the per-chunk count cap above: the body
+      // is well-formed, there is simply no room for these legs. 400 would tell a client
+      // "you sent something invalid" when the correct reaction is "send fewer, or send the
+      // rest as a new batch". The cause comes from the store's `reason` discriminant, never
+      // from matching its prose, so rewording a message cannot change a status code.
+      if (result.reason === "over-capacity") {
+        reject(`pythia batch: REJECTED append ${batchId} 413 — ${result.error}`);
+        return c.json({ code: PYTHIA_VALIDATION, error: result.error }, 413);
+      }
+      const status = result.reason === "unknown-batch" ? 404 : 400;
       return c.json({ code: PYTHIA_VALIDATION, error: result.error }, status);
     }
 

@@ -7,7 +7,12 @@ vi.mock("./db.js", () => ({
   withBroadcastTransaction: vi.fn((fn: () => unknown) => fn()),
 }));
 
-import { BatchFiller, NODE_MEMPOOL_CAPACITY, type BatchFillerOptions } from "./batchFiller.js";
+import {
+  BatchFiller,
+  MAX_PLACEMENTS_PER_TICK,
+  NODE_MEMPOOL_CAPACITY,
+  type BatchFillerOptions,
+} from "./batchFiller.js";
 import type { BatchStore, BatchItem } from "./batchStore.js";
 import { withBroadcastTransaction } from "./db.js";
 import type { MempoolKeyView, MempoolSnapshot } from "./mempoolObserver.js";
@@ -70,9 +75,14 @@ function callCount(method: (...args: never[]) => unknown): number {
   return vi.mocked(method).mock.calls.length;
 }
 
-/** `NODE_MEMPOOL_CAPACITY` pending keys on one target — i.e. no headroom left there. */
-function fullMempoolKeys(targetId: string, url: string): MempoolKeyView[] {
-  return Array.from({ length: NODE_MEMPOOL_CAPACITY }, (_, i) => ({
+/** `count` pending keys on one target — i.e. that much of its `NODE_MEMPOOL_CAPACITY`
+ * headroom already spent. Defaults to the whole capacity: no headroom left there. */
+function occupiedMempoolKeys(
+  targetId: string,
+  url: string,
+  count: number = NODE_MEMPOOL_CAPACITY,
+): MempoolKeyView[] {
+  return Array.from({ length: count }, (_, i) => ({
     requestKey: `${targetId}-full-${i}`,
     status: "pending",
     targetId,
@@ -80,6 +90,54 @@ function fullMempoolKeys(targetId: string, url: string): MempoolKeyView[] {
     pool: "upload",
     placedAt: new Date().toISOString(),
   }));
+}
+
+/** An n-node upload fleet — the shape design.md derives its 8 x NODE_MEMPOOL_CAPACITY
+ * (80,000-row) worst-case headroom from. */
+function fleetOf(size: number): Array<{ id: string; url: string; pool: "upload" }> {
+  return Array.from({ length: size }, (_, i) => ({
+    id: `node-${i}`,
+    url: `https://node-${i}`,
+    pool: "upload" as const,
+  }));
+}
+
+/** A `BatchStore` double over `count` queued legs that reads like the real SQLite one:
+ * `allQueuedAcrossBatches` returns at most its `limit` argument, and `markPlaced` takes a
+ * row out of that read. Both halves are load-bearing for the per-tick bound tests — a
+ * double that ignored `limit` would make a read-bounded filler look unbounded, and one
+ * whose placed rows stayed queued would re-offer them on the next tick. */
+function makeDrainableBatches(count: number, batchId = "b1"): { batches: BatchStore; items: BatchItem[] } {
+  const items: BatchItem[] = Array.from({ length: count }, (_, index) => ({
+    index,
+    cmd: notExpiredCmd(),
+    state: "queued",
+  }));
+  const batches = {
+    allQueuedAcrossBatches: vi.fn((limit: number) =>
+      items
+        .filter((it) => it.state === "queued")
+        .slice(0, limit)
+        .map((item) => ({ batchId, chainId: 0, item })),
+    ),
+    allPlacedAcrossBatches: vi.fn(() => []),
+    markExpired: vi.fn(),
+    markPlaced: vi.fn((_b: string, index: number) => {
+      const it = items[index];
+      if (it) it.state = "placed";
+    }),
+    markMined: vi.fn(),
+    requeue: vi.fn(),
+    sweepExpired: vi.fn(() => 0),
+    prune: vi.fn(() => 0),
+  } as unknown as BatchStore;
+  return { batches, items };
+}
+
+/** Which item each `submitFn` call carried, by index — `notExpiredCmd()` returns a fresh
+ * object per leg, so the cmd identity IS the leg's identity. */
+function indexOfOfferedCmd(items: BatchItem[], cmd: unknown): number {
+  return items.findIndex((it) => it.cmd === cmd);
 }
 
 describe("BatchFiller", () => {
@@ -90,31 +148,12 @@ describe("BatchFiller", () => {
   // by hash so nothing executes twice on chain, but the wasted round-trips compound
   // with every overlapping tick, against the one node the backlog is already pointed at.
   it("never offers the same queued item twice when a slow tick overlaps the next one", async () => {
-    const items = new Map<number, BatchItem>();
-    for (let i = 0; i < 20; i += 1) items.set(i, { index: i, cmd: notExpiredCmd(), state: "queued" });
-    const batches = {
-      allQueuedAcrossBatches: vi.fn((limit: number) =>
-        [...items.values()]
-          .filter((it) => it.state === "queued")
-          .slice(0, limit)
-          .map((item) => ({ batchId: "b1", chainId: 0, item })),
-      ),
-      allPlacedAcrossBatches: vi.fn(() => []),
-      markExpired: vi.fn(),
-      // Mirrors SQLite: a placed row leaves the queued read immediately.
-      markPlaced: vi.fn((_b: string, index: number) => {
-        const it = items.get(index);
-        if (it) it.state = "placed";
-      }),
-      markMined: vi.fn(),
-      requeue: vi.fn(),
-      sweepExpired: vi.fn(() => 0),
-      prune: vi.fn(() => 0),
-    } as unknown as BatchStore;
+    // The store double mirrors SQLite: a placed row leaves the queued read immediately.
+    const { batches, items } = makeDrainableBatches(20);
 
     const offered: number[] = [];
     const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async (_t, cmds) => {
-      const index = [...items.values()].findIndex((it) => it.cmd === cmds[0]);
+      const index = indexOfOfferedCmd(items, cmds[0]);
       offered.push(index);
       await new Promise((resolve) => setTimeout(resolve, 2)); // a node round-trip
       return { accepted: 1, keys: [`rk-${index}`] };
@@ -161,13 +200,17 @@ describe("BatchFiller", () => {
 
   // An unbounded read materializes the ENTIRE backlog on every 15s tick (the defect
   // design.md measures): the fleet can never accept more than its summed headroom in one
-  // tick, so anything beyond that bound is read, parsed, and thrown away.
-  it("reads no more queued items than the fleet's summed headroom", async () => {
-    const batches = makeBatches([], []);
+  // tick, so anything beyond that bound is read, parsed, and thrown away. When that summed
+  // headroom is BELOW MAX_PLACEMENTS_PER_TICK, it is still the binding bound — a nearly
+  // full fleet must not be offered 500 legs it has no room for.
+  it("reads and places no more than the fleet's summed headroom when that is tighter than the per-tick bound", async () => {
+    const { batches } = makeDrainableBatches(1000);
+    // 5 keys of headroom left on one node, 2 on the other: 7 all told, far under the bound.
     const occupied: MempoolKeyView[] = [
-      { requestKey: "rk-a", status: "pending", targetId: "node-a", url: "https://a", pool: "upload", placedAt: "x" },
-      { requestKey: "rk-b", status: "piling-up", targetId: "node-b", url: "https://b", pool: "upload", placedAt: "x" },
+      ...occupiedMempoolKeys("node-a", "https://a", NODE_MEMPOOL_CAPACITY - 5),
+      ...occupiedMempoolKeys("node-b", "https://b", NODE_MEMPOOL_CAPACITY - 2),
     ];
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk"] }));
     const filler = new BatchFiller({
       batches,
       targets: () => [
@@ -176,13 +219,106 @@ describe("BatchFiller", () => {
       ],
       mempool: { snapshot: () => snapshotWithKeys(occupied) },
       placements: makePlacements(),
-      submitFn: vi.fn(),
+      submitFn,
       clock: () => NOW_MS,
     });
 
     await filler.tick();
 
-    expect(batches.allQueuedAcrossBatches).toHaveBeenCalledWith(2 * NODE_MEMPOOL_CAPACITY - 2);
+    expect(batches.allQueuedAcrossBatches).toHaveBeenCalledWith(7);
+    expect(submitFn).toHaveBeenCalledTimes(7);
+  });
+
+  // design.md "Bounding per-tick work, independent of backlog size": the ROWS READ are the
+  // memory cost. At 8 nodes the summed headroom is 80,000 rows of ~4.2 KB signed command
+  // each — ~105 MB JSON-parsed in a single tick, then dialled one sequential HTTP request
+  // per leg (~17 minutes at 25,000 legs). Bounding only the dial loop would leave that
+  // ~105 MB read exactly where it is, so the bound has to reach the read itself.
+  it("places at most MAX_PLACEMENTS_PER_TICK from a backlog far larger than the bound, and READS no more than it places", async () => {
+    const { batches } = makeDrainableBatches(1200);
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk"] }));
+    const filler = new BatchFiller({
+      batches,
+      targets: () => fleetOf(8), // 8 x NODE_MEMPOOL_CAPACITY = 80,000 of headroom
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(submitFn).toHaveBeenCalledTimes(MAX_PLACEMENTS_PER_TICK);
+    // The memory claim, asserted directly rather than inferred from the dial count: the
+    // limit handed to the store is the bound, NOT the fleet's 80,000 headroom.
+    expect(batches.allQueuedAcrossBatches).toHaveBeenCalledWith(MAX_PLACEMENTS_PER_TICK);
+  });
+
+  // Bounding a tick must only PACE the drain, never cap it: every leg of a backlog bigger
+  // than the bound still has to land, exactly once, across successive ticks. 500/tick is
+  // ~33 legs/sec against a chain that absorbs ~0.73 — the pacing costs nothing.
+  it("drains a backlog larger than the bound completely across successive ticks, each leg exactly once", async () => {
+    const { batches, items } = makeDrainableBatches(1200);
+    const offered: number[] = [];
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async (_t, cmds) => {
+      const index = indexOfOfferedCmd(items, cmds[0]);
+      offered.push(index);
+      return { accepted: 1, keys: [`rk-${index}`] };
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => fleetOf(8),
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    const perTick: number[] = [];
+    for (let tick = 0; tick < Math.ceil(1200 / MAX_PLACEMENTS_PER_TICK); tick += 1) {
+      const before = offered.length;
+      await filler.tick();
+      perTick.push(offered.length - before);
+    }
+
+    expect(perTick).toEqual([MAX_PLACEMENTS_PER_TICK, MAX_PLACEMENTS_PER_TICK, 1200 - 2 * MAX_PLACEMENTS_PER_TICK]);
+    // Nothing offered twice, and nothing skipped: all 1,200 indices, once each.
+    expect(offered).toHaveLength(1200);
+    expect(new Set(offered).size).toBe(1200);
+    expect(Math.min(...offered)).toBe(0);
+    expect(Math.max(...offered)).toBe(1199);
+  });
+
+  // v3.4.3's spreading must survive the bound: a bounded tick is still a fan across the
+  // fleet, not 500 legs piled onto the first eligible node (which at scale is exactly the
+  // silent-truncation failure v3.4.3 shipped to fix).
+  it("still SPREADS a bounded tick across the fleet instead of concentrating its placements", async () => {
+    const { batches } = makeDrainableBatches(1200);
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk"] }));
+    const filler = new BatchFiller({
+      batches,
+      targets: () => fleetOf(4),
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(submitFn).toHaveBeenCalledTimes(MAX_PLACEMENTS_PER_TICK);
+    const perTarget = new Map<string, number>();
+    for (const call of submitFn.mock.calls) {
+      const id = (call[0] as { id: string }).id;
+      perTarget.set(id, (perTarget.get(id) ?? 0) + 1);
+    }
+    expect([...perTarget.keys()].sort()).toEqual(["node-0", "node-1", "node-2", "node-3"]);
+    expect([...perTarget.values()]).toEqual([
+      MAX_PLACEMENTS_PER_TICK / 4,
+      MAX_PLACEMENTS_PER_TICK / 4,
+      MAX_PLACEMENTS_PER_TICK / 4,
+      MAX_PLACEMENTS_PER_TICK / 4,
+    ]);
   });
 
   it("does not read the queue at all when the whole fleet is out of headroom", async () => {
@@ -191,7 +327,7 @@ describe("BatchFiller", () => {
     const filler = new BatchFiller({
       batches,
       targets: () => [{ id: "full-node", url: "https://full", pool: "upload" }],
-      mempool: { snapshot: () => snapshotWithKeys(fullMempoolKeys("full-node", "https://full")) },
+      mempool: { snapshot: () => snapshotWithKeys(occupiedMempoolKeys("full-node", "https://full")) },
       placements: makePlacements(),
       submitFn: vi.fn(),
       clock: () => NOW_MS,

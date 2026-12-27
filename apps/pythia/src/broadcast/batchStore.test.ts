@@ -2,7 +2,12 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BatchStore, QUEUED_ACROSS_BATCHES_SQL } from "./batchStore.js";
+import {
+  BatchStore,
+  QUEUED_ACROSS_BATCHES_SQL,
+  MAX_BATCH_ITEMS,
+  CHAIN_ABSORPTION_LEGS_PER_SEC,
+} from "./batchStore.js";
 import { getBroadcastDb, BATCH_SUMMARY_RETENTION_MS, ABANDONED_BATCH_TTL_MS } from "./db.js";
 
 let dir: string;
@@ -509,5 +514,222 @@ describe("BatchStore — pruning completed batches", () => {
 
     expect(store.prune(now + BATCH_SUMMARY_RETENTION_MS * 10)).toBe(0);
     expect(store.status(batchId)!.queued).toBe(1);
+  });
+});
+
+/** Append `n` items in `chunk`-sized pieces, the way a real chunked ingestion arrives. */
+function appendChunked(store: BatchStore, batchId: string, n: number, chunk = 1000): void {
+  for (let sent = 0; sent < n; sent += chunk) {
+    const size = Math.min(chunk, n - sent);
+    const result = store.append(
+      batchId,
+      Array.from({ length: size }, (_, i) => ({ cmd: `leg-${sent + i}` })),
+    );
+    expect(result).toEqual({ accepted: size });
+  }
+}
+
+describe("BatchStore — MAX_BATCH_ITEMS, the per-batch total cap", () => {
+  it("accepts chunks up to exactly MAX_BATCH_ITEMS and refuses the chunk that would cross it, naming the running total, the incoming count and the limit", () => {
+    // The cap is a TOTAL, so it can only be enforced against the count already appended:
+    // every individual chunk here is a legal 1000-leg chunk, and the per-request cap in
+    // routes/batch.ts cannot see the running total at all.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(0);
+    appendChunked(store, batchId, MAX_BATCH_ITEMS - 1);
+
+    const refused = store.append(batchId, [{ cmd: "would-be-25000" }, { cmd: "would-be-25001" }]);
+
+    expect(refused).toHaveProperty("error");
+    const error = (refused as { error: string }).error;
+    // All three numbers, so a caller knows how much still fits without guessing.
+    expect(error).toContain("24999");
+    expect(error).toContain("2");
+    expect(error).toContain("25000");
+    // The boundary itself is legal: the refusal is about crossing, not about reaching.
+    expect(store.append(batchId, [{ cmd: "the-25000th" }])).toEqual({ accepted: 1 });
+    expect(store.status(batchId)!.queued).toBe(MAX_BATCH_ITEMS);
+    expect(store.append(batchId, [{ cmd: "the-25001st" }])).toHaveProperty("error");
+    expect(appendedColumn(batchId)).toBe(MAX_BATCH_ITEMS);
+  });
+
+  it("a refused over-capacity append inserts NOTHING — not even the part of the chunk that would have fitted", () => {
+    // 24,999 appended + a 2-item chunk: the first item fits. A per-item check inside the
+    // insert loop would take it and refuse the second, leaving the caller with a batch
+    // whose count it cannot predict and a chunk it cannot safely retry.
+    const store = new BatchStore({ filePath: path() });
+    const batchId = store.create(0);
+    appendChunked(store, batchId, MAX_BATCH_ITEMS - 1);
+
+    store.append(batchId, [{ cmd: "fits" }, { cmd: "does-not-fit" }]);
+
+    expect(store.status(batchId)!.queued).toBe(MAX_BATCH_ITEMS - 1);
+    expect(itemRowCount()).toBe(MAX_BATCH_ITEMS - 1);
+    // The counter IS the index allocator: an increment without rows leaves a permanent hole.
+    expect(appendedColumn(batchId)).toBe(MAX_BATCH_ITEMS - 1);
+  });
+
+  it("MAX_BATCH_ITEMS is 25,000 — the derived limit, not a round number", () => {
+    // 85,000 legs is where drain at 0.49 legs/sec EQUALS chainweb's 172,800 s TTL ceiling,
+    // i.e. undeliverable by any gateway. 25,000 is 30% of that budget, a 3.4x margin.
+    expect(MAX_BATCH_ITEMS).toBe(25_000);
+  });
+});
+
+/**
+ * A fixed clock for the feasibility tests. Every expected number below is arithmetic
+ * against THIS instant, so the assertions are exact rather than approximate.
+ */
+const NOW_MS = 1_800_000_000_000;
+const NOW_SECONDS = NOW_MS / 1000;
+
+/** `n` items that all expire `inSeconds` after {@link NOW_SECONDS}. */
+const expiringIn = (n: number, inSeconds: number) =>
+  // The whole `{cmd}` envelope, not its inner string: `expiryOf` reads `cmd.cmd`.
+  Array.from({ length: n }, () => ({ cmd: cmdExpiring(NOW_SECONDS, inSeconds) }));
+
+describe("BatchStore — finalize refuses a batch that cannot physically drain before it expires", () => {
+  it("is derived against 0.49 legs/sec — the conservative measured absorption rate", () => {
+    // 753 legs / ~30 min at 57% block fullness = 0.418/sec -> 0.73/sec at 100%; the same
+    // arithmetic at the 119k-gas step-12 profile gives 0.49. A planner may route either, so
+    // feasibility is judged against the slower one.
+    expect(CHAIN_ABSORPTION_LEGS_PER_SEC).toBe(0.49);
+  });
+
+  it("refuses a batch whose drain outlasts its earliest expiry, naming every number, and leaves it NOT finalized", () => {
+    // 1000 legs need 2041 s at 0.49/sec; these expire in 60 s. Refusing at finalize is the
+    // whole point: the alternative is discovering it hours later as a pile of dead legs
+    // that must be rebuilt and re-signed, because TTL lives inside the signed payload.
+    const store = new BatchStore({ filePath: path(), now: () => NOW_MS });
+    const batchId = store.create(0);
+    store.append(batchId, expiringIn(1000, 60));
+
+    const result = store.finalize(batchId, 1000);
+
+    expect(result).toHaveProperty("error");
+    const error = (result as { error: string }).error;
+    expect(error).toContain("1000"); // this batch's item count
+    expect(error).toContain("0"); // nothing pending ahead of it
+    expect(error).toContain("2041"); // required drain seconds
+    expect(error).toContain(String(NOW_SECONDS + 60)); // the deadline, in epoch seconds
+    expect(error).toContain("1981"); // the shortfall
+    // NOT finalized, so the caller can still remediate (drop legs, re-sign, split).
+    const status = store.status(batchId)!;
+    expect(status.finalized).toBe(false);
+    expect(status.total).toBeNull();
+  });
+
+  it("finalizes the SAME item count when the TTLs are generous", () => {
+    // Pins that the refusal is about the deadline, not about the size: identical 1000-leg
+    // batch, a full 48 h TTL, accepted.
+    const store = new BatchStore({ filePath: path(), now: () => NOW_MS });
+    const batchId = store.create(0);
+    store.append(batchId, expiringIn(1000, 172_800));
+
+    expect(store.finalize(batchId, 1000)).toEqual({ ok: true, total: 1000 });
+    expect(store.status(batchId)!.finalized).toBe(true);
+  });
+
+  it("finalizes normally when EVERY item's expires_at is NULL", () => {
+    // Acceptance criterion 4: an unparseable meta.creationTime/meta.ttl is a separate known
+    // defect. Treating "unknown deadline" as "already too late" would convert it into a
+    // hard finalize failure for batches that are perfectly deliverable — and would reject
+    // every batch in the existing suite, whose cmds carry no TTL at all.
+    const store = new BatchStore({ filePath: path(), now: () => NOW_MS });
+    const batchId = store.create(0);
+    store.append(
+      batchId,
+      Array.from({ length: 1000 }, (_, i) => ({ cmd: `no-ttl-metadata-${i}` })),
+    );
+
+    expect(store.finalize(batchId, 1000)).toEqual({ ok: true, total: 1000 });
+  });
+
+  it("uses the EARLIEST expiry even when it is in the middle of the append order, not the first or the last", () => {
+    // 400 generous legs, one tight leg, 400 more generous ones. Taking the first item's
+    // expiry, the last item's, or MAX instead of MIN all yield a 48 h deadline here, which
+    // 1635 s of drain clears easily — so each of those bugs passes this batch silently
+    // while the one leg that matters is already doomed.
+    const store = new BatchStore({ filePath: path(), now: () => NOW_MS });
+    const batchId = store.create(0);
+    store.append(batchId, expiringIn(400, 172_800));
+    store.append(batchId, expiringIn(1, 60));
+    store.append(batchId, expiringIn(400, 172_800));
+
+    const result = store.finalize(batchId, 801);
+
+    expect(result).toHaveProperty("error");
+    const error = (result as { error: string }).error;
+    expect(error).toContain(String(NOW_SECONDS + 60));
+    expect(error).not.toContain(String(NOW_SECONDS + 172_800));
+    expect(error).toContain("1635"); // 801 legs / 0.49
+    expect(error).toContain("1575"); // the shortfall
+    expect(store.status(batchId)!.finalized).toBe(false);
+  });
+
+  it("HEADLINE: two batches that each pass in isolation are refused when finalized back-to-back with the first still undelivered", () => {
+    // The evasion the count cap pushes callers toward: split 100k into four 25k batches and
+    // finalize them concurrently. Each passes its own check while the aggregate is far past
+    // the TTL ceiling — the filler drains ONE shared queue, so the backlog, not the batch,
+    // is the real queue. 4500 legs need 9184 s and 2000 need 4082, both inside the 10,000 s
+    // deadline; together 6500 legs need 13,265 s and nothing can save the second batch.
+    const store = new BatchStore({ filePath: path(), now: () => NOW_MS });
+    // Ingested the way a caller splitting a run actually does it: one batch at a time.
+    // (Appending both up front refuses the FIRST one too — correctly: a queued leg is
+    // being drained by the filler whether or not its batch has been finalized.)
+    const first = store.create(0);
+    store.append(first, expiringIn(4500, 10_000));
+    expect(store.finalize(first, 4500)).toEqual({ ok: true, total: 4500 });
+
+    const second = store.create(0);
+    store.append(second, expiringIn(2000, 10_000));
+    const result = store.finalize(second, 2000);
+
+    expect(result).toHaveProperty("error");
+    const error = (result as { error: string }).error;
+    expect(error).toContain("2000"); // this batch
+    expect(error).toContain("4500"); // undelivered ahead of it
+    expect(error).toContain("6500"); // projected total
+    expect(error).toContain("13265"); // required drain for the projection
+    expect(error).toContain("3265"); // the shortfall
+    // When the queue ahead dominates, the message must say so: the caller's lever is
+    // waiting, not splitting — splitting is what got it here.
+    expect(error).toContain("AHEAD");
+    expect(store.status(second)!.finalized).toBe(false);
+  });
+
+  it("counts PLACED legs in the backlog ahead, not only queued ones", () => {
+    // A placed-but-unmined leg still consumes the chain's absorption capacity ahead of this
+    // batch. Counting only 'queued' would make the projection drop to zero the moment the
+    // filler hands the backlog to the nodes — precisely when it is most real.
+    const store = new BatchStore({ filePath: path(), now: () => NOW_MS });
+    const ahead = store.create(0);
+    store.append(ahead, expiringIn(100, 172_800));
+    for (let i = 0; i < 100; i++) store.markPlaced(ahead, i, `req-${i}`, "node-a");
+    expect(store.status(ahead)!.queued).toBe(0);
+
+    const batchId = store.create(0);
+    store.append(batchId, expiringIn(1400, 3000));
+    const result = store.finalize(batchId, 1400);
+
+    // 1400 alone needs 2857 s and would pass; 1500 needs 3061 s and does not.
+    expect(result).toHaveProperty("error");
+    const error = (result as { error: string }).error;
+    expect(error).toContain("100"); // the placed legs ahead
+    expect(error).toContain("1500"); // projected
+    expect(error).toContain("61"); // the shortfall
+    expect(store.status(batchId)!.finalized).toBe(false);
+  });
+
+  it("EXCLUDES the batch being finalized from the backlog ahead, so its own legs are never counted twice", () => {
+    // The same 1400-leg, 3000 s batch as above, alone in the system: 2857 s of drain, inside
+    // its deadline, accepted. Counting its own queued rows as "pending ahead" would double
+    // the projection to 5714 s and refuse every batch that is perfectly feasible.
+    const store = new BatchStore({ filePath: path(), now: () => NOW_MS });
+    const batchId = store.create(0);
+    store.append(batchId, expiringIn(1400, 3000));
+
+    expect(store.finalize(batchId, 1400)).toEqual({ ok: true, total: 1400 });
+    expect(store.status(batchId)!.finalized).toBe(true);
   });
 });

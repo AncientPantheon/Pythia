@@ -11,6 +11,46 @@ import { expiryOf } from "./ttl.js";
 
 export type BatchItemState = "queued" | "placed" | "mined" | "expired-undelivered";
 
+/**
+ * Maximum legs in ONE batch, counting every chunk ever appended to it.
+ *
+ * Derived, not chosen. Chain 0 absorbs ~0.49 legs/sec at the step-12 gas profile — the
+ * conservative of the two measured figures (see {@link CHAIN_ABSORPTION_LEGS_PER_SEC}) —
+ * so 25,000 legs drain in ~14.2 h against chainweb's hard 172,800 s (48 h) TTL ceiling:
+ * **30 % of the budget, a 3.4x margin** for congestion, a slow node, or a gas profile worse
+ * than measured. It also sits under the fleet's aggregate mempool capacity (8 x 10,000).
+ *
+ * The number that matters more is the one just above it: at **85,000 legs the drain EQUALS
+ * the TTL ceiling**, so such a batch is undeliverable by any gateway — its last legs expire
+ * before the chain can physically reach them. That is arithmetic between the chain's
+ * absorption rate and its own admission ceiling; no body cap, extra concurrency or faster
+ * transport can move it, because the bottleneck is block gas.
+ *
+ * Hence 100,000 legs must be **sequential waves, never one batch**: TTL starts at SIGNING
+ * and cannot be extended, so signing all 100,000 up front burns ~40 h of wave 4's 48 h
+ * budget before anyone offers it to a node, while signing each wave when its turn comes
+ * gives every wave a full budget.
+ */
+export const MAX_BATCH_ITEMS = 25_000;
+
+/**
+ * How fast one chain absorbs legs, in legs per second — the measured physics the whole
+ * feasibility check is built on.
+ *
+ * Measured, then derated twice. The hub's own instrumented evict (2026-12-23) placed 753
+ * legs in ~30 min = 0.418 legs/sec at 57 % block fullness, so 0.418 / 0.57 = **0.73
+ * legs/sec at 100 %** on its step-0 gas profile. Cross-checked against gas: a 2,000,000
+ * block budget / 79,000 avg per leg = ~25 legs/block, and 25 / 0.73 = ~34 s per block,
+ * consistent with chainweb's ~30 s cadence.
+ *
+ * At the step-12 profile (119k avg gas per leg) the identical arithmetic gives **0.49
+ * legs/sec**, and we design against the slower figure because a planner may route either.
+ *
+ * Neither number is ours to change: the bottleneck is block gas, so no amount of
+ * concurrency, batching or transport tuning moves it.
+ */
+export const CHAIN_ABSORPTION_LEGS_PER_SEC = 0.49;
+
 export interface BatchItem {
   index: number;
   /** Raw signed command. Cleared (`undefined`) once `mined` or `expired-undelivered`. */
@@ -22,6 +62,25 @@ export interface BatchItem {
   requestKey?: string;
   /** Set once `placed`. */
   targetId?: string;
+}
+
+/**
+ * Why the store refused a mutation. The route maps this to a status code (an
+ * `"over-capacity"` append is a 413, everything else a 400/404) — a discriminant rather
+ * than a `String.includes` on the prose, so rewording a message can never silently
+ * change an HTTP contract.
+ */
+export type BatchRefusalReason =
+  | "unknown-batch"
+  | "already-finalized"
+  | "over-capacity"
+  | "count-mismatch"
+  | "ttl-infeasible";
+
+/** A refused mutation: the operator-facing prose plus its machine-readable cause. */
+export interface BatchRefused {
+  error: string;
+  reason: BatchRefusalReason;
 }
 
 export interface BatchStatus {
@@ -108,9 +167,17 @@ function toItem(row: ItemRow): BatchItem {
  */
 export class BatchStore {
   private readonly filePath: string;
+  /**
+   * Epoch milliseconds, injectable. Only {@link finalize}'s feasibility check reads it —
+   * every other time-dependent method (`sweepExpired`, `prune`) takes its instant as a
+   * parameter, but `finalize`'s signature is the caller's contract, so the clock comes in
+   * through the constructor instead of being hard-wired to `Date.now()`.
+   */
+  private readonly now: () => number;
 
-  constructor(opts: { filePath: string }) {
+  constructor(opts: { filePath: string; now?: () => number }) {
     this.filePath = opts.filePath;
+    this.now = opts.now ?? Date.now;
     // Open eagerly so the schema exists before the first read, and so a store built
     // on an existing file is immediately usable.
     getBroadcastDb(this.filePath);
@@ -150,20 +217,64 @@ export class BatchStore {
   }
 
   /**
+   * How many legs are still undelivered across every OTHER batch — `queued` or `placed`,
+   * which together are exactly the work the chain must absorb before (and alongside) this
+   * batch. A `COUNT(*)` over the state index, never a materialization: counting via
+   * `allQueuedAcrossBatches()` would JSON-parse the whole backlog's signed commands on the
+   * finalize path, which is the memory cost the bounded reads exist to remove.
+   *
+   * `placed` counts because a placed-but-unmined leg still occupies absorption capacity
+   * ahead of this batch; `mined` rows are deleted and `expired-undelivered` ones are dead,
+   * so neither can consume any.
+   */
+  private undeliveredOutsideBatch(batchId: string): number {
+    return this.db
+      .prepare(
+        "SELECT COUNT(*) FROM batch_items" +
+          " WHERE state IN ('queued', 'placed') AND batch_id != ?",
+      )
+      .pluck()
+      .get(batchId) as number;
+  }
+
+  /**
    * Append a chunk of items to a batch. Refuses (appending nothing) for an
-   * unknown batchId or a batch that's already finalized — chunked ingestion
-   * stops accepting more the moment the caller has said "that's everything."
+   * unknown batchId, a batch that's already finalized — chunked ingestion
+   * stops accepting more the moment the caller has said "that's everything" —
+   * or a chunk that would take the batch past {@link MAX_BATCH_ITEMS}.
+   *
+   * The total cap lives here rather than only in the route because it is an
+   * invariant of the batch, not of one HTTP request: the route sees a single
+   * chunk, the store sees the running total.
    */
   append(
     batchId: string,
     items: Array<{ cmd: unknown; referenceTag?: string }>,
-  ): { accepted: number } | { error: string } {
+  ): { accepted: number } | BatchRefused {
     const db = this.db;
     const batch = db
       .prepare("SELECT finalized FROM batches WHERE batch_id = ?")
       .get(batchId) as { finalized: number } | undefined;
-    if (!batch) return { error: `unknown batchId: ${batchId}` };
-    if (batch.finalized) return { error: `batch already finalized: ${batchId}` };
+    if (!batch) return { reason: "unknown-batch", error: `unknown batchId: ${batchId}` };
+    if (batch.finalized) {
+      return { reason: "already-finalized", error: `batch already finalized: ${batchId}` };
+    }
+
+    // {@link MAX_BATCH_ITEMS} is a TOTAL, so it can only be checked against the running
+    // count: every chunk of a chunked ingestion is individually legal, and the route's
+    // per-request cap cannot see how many came before. All-or-nothing — a partial take
+    // would leave the caller a count it cannot predict and a chunk it cannot retry.
+    const appended = this.appendedCount(batchId);
+    if (appended + items.length > MAX_BATCH_ITEMS) {
+      return {
+        reason: "over-capacity",
+        error:
+          `batch capacity exceeded: ${appended} items already appended + ${items.length} ` +
+          `incoming exceeds the ${MAX_BATCH_ITEMS}-item limit (MAX_BATCH_ITEMS). ` +
+          `Nothing was appended. A larger run must be sent as sequential batches, each ` +
+          `signed when its turn comes — TTL starts at signing and cannot be extended.`,
+      };
+    }
 
     const insert = db.prepare(
       "INSERT INTO batch_items (batch_id, idx, cmd, reference_tag, state, expires_at)" +
@@ -189,21 +300,96 @@ export class BatchStore {
   /**
    * Mark a batch complete at `totalExpected` items. Refuses (without marking
    * finalized) if the count appended so far doesn't match — the caller can
-   * keep appending more chunks, or retry finalize once it does.
+   * keep appending more chunks, or retry finalize once it does — or if the batch
+   * provably cannot drain before its own earliest leg expires
+   * ({@link ttlInfeasibility}).
+   *
+   * Finalize is where the feasibility check belongs: it is the first moment the batch is
+   * complete, so the first moment its true count is known, and it is before a single leg
+   * has been offered to a node. The alternative is discovering the same arithmetic hours
+   * later as a pile of expired legs that must be rebuilt and re-signed.
    */
-  finalize(batchId: string, totalExpected: number): { ok: true; total: number } | { error: string } {
+  finalize(batchId: string, totalExpected: number): { ok: true; total: number } | BatchRefused {
     const db = this.db;
     const exists = db.prepare("SELECT 1 FROM batches WHERE batch_id = ?").pluck().get(batchId);
-    if (!exists) return { error: `unknown batchId: ${batchId}` };
+    if (!exists) return { reason: "unknown-batch", error: `unknown batchId: ${batchId}` };
 
     const appended = this.appendedCount(batchId);
     if (appended !== totalExpected) {
       return {
+        reason: "count-mismatch",
         error: `totalExpected ${totalExpected} does not match ${appended} items appended so far`,
       };
     }
+    const infeasible = this.ttlInfeasibility(batchId);
+    if (infeasible) return infeasible;
+
     db.prepare("UPDATE batches SET finalized = 1, total = ? WHERE batch_id = ?").run(totalExpected, batchId);
     return { ok: true, total: totalExpected };
+  }
+
+  /**
+   * Whether this batch provably cannot drain before its own earliest leg expires, as a
+   * ready-made refusal — or `undefined` when it can.
+   *
+   *     projected      = this batch's undelivered legs + every other batch's
+   *     required_drain = projected / CHAIN_ABSORPTION_LEGS_PER_SEC
+   *     deadline       = MIN(expires_at) over THIS batch's undelivered legs
+   *     refuse when      now + required_drain > deadline
+   *
+   * The projection spans the whole backlog, not this batch alone, because `BatchFiller`
+   * drains every batch from one shared queue: a per-batch check is trivially evaded by
+   * splitting 100,000 legs into four 25,000-leg batches, each of which passes its own
+   * check at 14.2 h while the aggregate needs 56.7 h — past the 48 h TTL ceiling.
+   *
+   * Scoped to `queued`/`placed` rows on both sides. An `expired-undelivered` row is
+   * already dead, so neither does it need draining nor may its lapsed `expires_at` drag
+   * the deadline into the past and refuse a batch whose live legs are all fine.
+   *
+   * `MIN` ignores NULLs, which is acceptance criterion 4 exactly: an item whose
+   * `meta.creationTime`/`meta.ttl` could not be parsed has `expires_at IS NULL` and never
+   * sets the deadline, and a batch where every item is such an item has no deadline at all
+   * and finalizes normally. An unknown deadline is a separate known defect and must not be
+   * silently converted into a finalize failure.
+   */
+  private ttlInfeasibility(batchId: string): BatchRefused | undefined {
+    const own = this.db
+      .prepare(
+        "SELECT COUNT(*) AS n, MIN(expires_at) AS deadline FROM batch_items" +
+          " WHERE batch_id = ? AND state IN ('queued', 'placed')",
+      )
+      .get(batchId) as { n: number; deadline: number | null };
+    if (own.deadline === null || own.n === 0) return undefined;
+
+    const ahead = this.undeliveredOutsideBatch(batchId);
+    const projected = own.n + ahead;
+    const requiredDrainSeconds = projected / CHAIN_ABSORPTION_LEGS_PER_SEC;
+    const nowSeconds = this.now() / 1000;
+    const shortfall = nowSeconds + requiredDrainSeconds - own.deadline;
+    if (shortfall <= 0) return undefined;
+
+    // Which lever the caller should pull depends on which side dominates the projection,
+    // so the message says it outright rather than leaving them to compare the numbers.
+    const diagnosis =
+      ahead > own.n
+        ? `The backlog AHEAD of this batch is the problem: ${ahead} of those ${projected} ` +
+          `legs belong to other batches, so this batch is deliverable on its own — wait ` +
+          `for the backlog to drain, then finalize it.`
+        : `This batch's own size is the problem: ${own.n} of those ${projected} legs are ` +
+          `its own. Re-sign it as smaller sequential waves, each signed when its turn ` +
+          `comes — TTL starts at signing and cannot be extended, so signing everything up ` +
+          `front burns the budget of every wave but the first.`;
+
+    return {
+      reason: "ttl-infeasible",
+      error:
+        `batch ${batchId} cannot drain before its earliest leg expires: ${own.n} legs in ` +
+        `this batch + ${ahead} undelivered legs ahead of it = ${projected} legs projected, ` +
+        `needing ${Math.round(requiredDrainSeconds)} s to drain at ` +
+        `${CHAIN_ABSORPTION_LEGS_PER_SEC} legs/sec, but this batch's earliest expires_at is ` +
+        `${own.deadline} (epoch seconds) — ${Math.round(shortfall)} s too late. ` +
+        `Not finalized, so the batch can still be remediated. ${diagnosis}`,
+    };
   }
 
   /** Live counts + finalize state for one batch, or undefined if unknown. */

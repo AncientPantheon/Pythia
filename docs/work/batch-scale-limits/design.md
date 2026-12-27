@@ -127,6 +127,33 @@ takes 50 ticks (~12 min) against a 14 h drain: irrelevant.
 
 The reentrancy guard added in v3.3.18 already prevents a long tick from overlapping the next.
 
+## The presumed-lost threshold must also be derived
+
+`PLACEMENT_PRESUMED_LOST_MS = 30 * 60_000` is the last hardcoded constant on this path, and at
+batch scale it is wrong by more than an order of magnitude.
+
+A placed leg is requeued when it is `piling-up` AND older than that constant. But `piling-up`
+only means "placed and not observed mined after 5 minutes" — it is the NORMAL state of a leg
+waiting its turn, not evidence of loss. At 25,000 legs the drain is 14.2 h, so EVERY leg
+crosses 30 minutes while sitting healthily in a node's mempool. The whole batch is requeued
+and re-offered, repeatedly, competing with fresh legs for the per-tick budget. A large batch
+never converges.
+
+This constant was already raised 5 min -> 30 min in v3.4.1. Raising it again would be the
+same mistake a third time, so it is derived instead:
+
+    expected_drain_ms = (placed_count / CHAIN_ABSORPTION_LEGS_PER_SEC) * 1000
+    presumed_lost_ms  = max(PLACEMENT_PRESUMED_LOST_FLOOR_MS, expected_drain_ms * 1.5)
+
+`placed_count` comes from `allPlacedAcrossBatches()`, which step 5 already calls and which
+does not parse `cmd` — so the derivation is free. Placed legs are exactly the population whose
+queue wait is being judged.
+
+At 753 placed legs the threshold is ~38 min; at 25,000 it is ~21 h, correctly longer than the
+14.2 h the batch legitimately needs; at a handful of legs the floor governs and today's
+behaviour is preserved. The two target-based requeue conditions (`targetId` absent, or the
+target has left the fleet) are unaffected — a stranded leg has nothing to do with waiting time.
+
 ## Acceptance criteria
 
 1. `append` refuses to take a batch past `MAX_BATCH_ITEMS`, counting items ALREADY appended,
@@ -147,3 +174,6 @@ The reentrancy guard added in v3.3.18 already prevents a long tick from overlapp
 7. Every new refusal reaches the `onRejected` sink added in v3.4.2.
 8. All limits are exported constants with their derivation in the docblock, so the next person
    can recompute rather than re-guess.
+10. The presumed-lost threshold scales with the placed backlog: a leg piling-up for 45 min
+    behind a 25,000-leg backlog is NOT requeued, the same leg behind a 10-leg backlog IS, and
+    a leg past the derived threshold at large scale still is.
