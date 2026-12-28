@@ -125,6 +125,9 @@ describe("collectOrganVersions — held-back verdicts from the deployer", () => 
     const organs = await organsWith(spool(verdictFile([HELD_CODEX])));
     const codex = organs.find((o) => o.key === "codex");
     expect(codex?.heldBack).toEqual({
+      // `kind` distinguishes a RESOLVER refusal (this case) from an adoption the image
+      // build rolled back — see the "an adoption the build rolled back" suite below.
+      kind: "held-back",
       target: "999.0.0",
       reason: 'blocked by peer @ouronet/ouronet-core@">=5.4.2"',
     });
@@ -348,7 +351,13 @@ describe("admin.js verRow — the rendered version row", () => {
     installed: string,
     available: string | null,
     updateAvailable: boolean,
-    heldBack?: { target: string | null; reason: string } | null,
+    // Mirrors `OrganHeldBack`: `kind` distinguishes a resolver refusal from an
+    // adoption the image build rolled back, and the renderer must word them differently.
+    heldBack?: {
+      kind?: "held-back" | "reverted";
+      target: string | null;
+      reason: string;
+    } | null,
   ) => FakeEl;
 
   type RenderVersionNetwork = (container: FakeEl, info: Record<string, unknown>) => void;
@@ -383,6 +392,36 @@ describe("admin.js verRow — the rendered version row", () => {
     target: "1.14.0",
     reason: 'blocked by peer @ouronet/ouronet-core@">=5.4.2"',
   };
+
+  const REVERTED = {
+    kind: "reverted" as const,
+    target: "1.14.0",
+    reason: "no space left on device",
+  };
+
+  it("says ROLLED BACK for a reverted adoption and never calls it deliberate", () => {
+    // A `reverted` verdict means the organ RESOLVED and INSTALLED fine and the image
+    // build then failed, so the deploy restored the committed pin. On this box that has
+    // been intermittent — one deploy adopted khronoton, the next did not — which points
+    // at the build host, not the release. Rendering it as "not adopted on purpose" sends
+    // the operator to the constructor team for a disk-full build. That cost a diagnostic
+    // round-trip on 2026-12-28.
+    const text = verRow("Codex", "@a/codex", "1.8.1", "1.14.0", true, REVERTED).textContent;
+    expect(text).toContain("ROLLED BACK");
+    expect(text).toContain("no space left on device");
+    expect(text).toContain("1.14.0");
+    expect(text).not.toMatch(/on purpose/i);
+    expect(text).not.toContain("→");
+  });
+
+  it("still calls a genuine resolver hold-back deliberate", () => {
+    const text = verRow("Codex", "@a/codex", "1.13.0", "1.14.0", true, {
+      kind: "held-back" as const,
+      ...HELD,
+    }).textContent;
+    expect(text).toMatch(/not adopted on purpose/i);
+    expect(text).not.toContain("ROLLED BACK");
+  });
 
   it("keeps the three pre-existing states untouched when nothing is held back", () => {
     // The verdict file does NOT exist on a dev box or on any box that has never
@@ -469,5 +508,85 @@ describe("admin.js verRow — the rendered version row", () => {
     // The organs that were NOT held back keep their ordinary readout.
     expect(text).toContain("Khronoton");
     expect(text).toContain("→");
+  });
+});
+
+/**
+ * Regression suite for the 2026-12-28 "organs never update and nothing says why".
+ *
+ * The deploy's revert path (build fails with newly adopted pins -> `git reset --hard
+ * origin/main` -> rebuild) used to DISCARD the staged verdicts. The intent was honest —
+ * never publish "adopted v1.14.0" for pins the build threw away — but the effect was that
+ * a reverted adoption is indistinguishable on the panel from "no deploy has ever run": a
+ * bare `v1.8.1 -> v1.14.0` arrow with no explanation.
+ *
+ * The deployer now rewrites each `adopted` verdict as `reverted` and publishes it. These
+ * tests pin the reporting half.
+ */
+describe("collectOrganVersions — an adoption the build rolled back", () => {
+  const REVERTED_CODEX = {
+    pkg: "@ancientpantheon/codex",
+    from: "1.8.1",
+    to: "1.8.1",
+    target: "1.14.0",
+    outcome: "reverted",
+    note: "no space left on device",
+  };
+
+  it("reports a reverted adoption instead of showing a bare arrow with no reason", async () => {
+    const rows = await collectOrganVersions({
+      env: spool(verdictFile([REVERTED_CODEX])),
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ "dist-tags": { latest: "1.14.0" } }), {
+          status: 200,
+        })) as unknown as typeof fetch,
+    });
+    const codex = rows.find((r) => r.pkg === "@ancientpantheon/codex")!;
+    expect(codex.heldBack).not.toBeNull();
+    expect(codex.heldBack!.target).toBe("1.14.0");
+    expect(codex.heldBack!.reason).toContain("no space left on device");
+  });
+
+  it("marks it as REVERTED, not held-back — the two have different causes and different fixes", async () => {
+    const rows = await collectOrganVersions({
+      env: spool(verdictFile([REVERTED_CODEX])),
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ "dist-tags": { latest: "1.14.0" } }), {
+          status: 200,
+        })) as unknown as typeof fetch,
+    });
+    const codex = rows.find((r) => r.pkg === "@ancientpantheon/codex")!;
+    // "held-back" means the RESOLVER refused it before the build ran — a real
+    // incompatibility the constructor must fix. "reverted" means it resolved and
+    // installed fine and the IMAGE BUILD then failed, which on this box has been
+    // intermittent (one deploy adopted khronoton, the next did not). Telling an
+    // operator "not adopted on purpose" for a disk-full build is a false diagnosis.
+    expect(codex.heldBack!.kind).toBe("reverted");
+  });
+
+  it("still reports a genuine resolver hold-back as held-back", async () => {
+    const rows = await collectOrganVersions({
+      env: spool(verdictFile([{ ...HELD_CODEX, target: "1.14.0" }])),
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ "dist-tags": { latest: "1.14.0" } }), {
+          status: 200,
+        })) as unknown as typeof fetch,
+    });
+    const codex = rows.find((r) => r.pkg === "@ancientpantheon/codex")!;
+    expect(codex.heldBack!.kind).toBe("held-back");
+  });
+
+  it("does NOT report a revert whose target is not the version the row advertises", async () => {
+    // Same rule the held-back path already follows: a reason recorded for 1.14.0 says
+    // nothing about 1.15.0, and asserting it would be a flat falsehood about a release
+    // no deploy has attempted.
+    const rows = await collectOrganVersions({
+      env: spool(verdictFile([REVERTED_CODEX])),
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ "dist-tags": { latest: "1.15.0" } }), {
+          status: 200,
+        })) as unknown as typeof fetch,
+    });
+    expect(rows.find((r) => r.pkg === "@ancientpantheon/codex")!.heldBack).toBeNull();
   });
 });

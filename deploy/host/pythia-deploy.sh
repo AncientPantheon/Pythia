@@ -200,13 +200,40 @@ fi
 # 2) Build the new image. Prefer BuildKit + --progress=plain (line-by-line, no
 #    cursor-rewrite → cleaner SSE terminal) WHEN buildx is present; otherwise fall
 #    back to the legacy builder, which streams fine and is all some hosts have.
+BUILD_OUT="$(mktemp)"
 build_image() {
+  : >"$BUILD_OUT"
   if DOCKER_BUILDKIT=1 docker buildx version >/dev/null 2>&1; then
-    DOCKER_BUILDKIT=1 docker build --progress=plain -t "$IMAGE" "$REPO" 2>&1 | tee -a "$LOG"
+    DOCKER_BUILDKIT=1 docker build --progress=plain -t "$IMAGE" "$REPO" 2>&1 | tee -a "$LOG" "$BUILD_OUT"
   else
     log "(buildx not present — using the legacy builder)"
-    docker build -t "$IMAGE" "$REPO" 2>&1 | tee -a "$LOG"
+    docker build -t "$IMAGE" "$REPO" 2>&1 | tee -a "$LOG" "$BUILD_OUT"
   fi
+  return "${PIPESTATUS[0]}"
+}
+
+# The single most useful line of a failed build, for the panel's reason field.
+#
+# Ordered by how specific the signal is, not by where it appears: an OOM kill or a full
+# disk explains EVERY later error in the log, so it must win over the `tsc` diagnostics it
+# caused. Falls back to the last non-empty line, which beats saying nothing.
+build_failure_reason() {
+  local hit
+  hit="$(grep -m1 -iE "no space left on device|cannot allocate memory|killed|out of memory|oom" "$BUILD_OUT" 2>/dev/null || true)"
+  [ -z "$hit" ] && hit="$(grep -m1 -E "error TS[0-9]+" "$BUILD_OUT" 2>/dev/null || true)"
+  [ -z "$hit" ] && hit="$(grep -m1 -iE "^ERROR|npm ERR!|ERESOLVE" "$BUILD_OUT" 2>/dev/null || true)"
+  [ -z "$hit" ] && hit="$(grep -v "^[[:space:]]*$" "$BUILD_OUT" 2>/dev/null | tail -1 || true)"
+  printf "%s" "$hit" | tr -d "\r" | cut -c1-300
+}
+
+# Resource state at the moment of failure. An intermittent build failure that reverts the
+# organ adoption looks identical to a deterministic incompatibility on the panel, and the
+# two have completely different fixes — this is how the NEXT failure tells us which it was
+# without anyone having to reproduce it.
+log_build_resources() {
+  log "  build-host state at failure:"
+  df -h "$REPO" /var/lib/docker 2>/dev/null | sed "s/^/    /" | tee -a "$LOG" >/dev/null || true
+  free -m 2>/dev/null | sed "s/^/    /" | tee -a "$LOG" >/dev/null || true
 }
 
 phase "2/5 · Build image"
@@ -221,8 +248,11 @@ phase "2/5 · Build image"
 # once. Only a failure on BOTH is a real deploy failure. (`if !` suppresses `set -e`/the
 # ERR trap for the probe, which is exactly what we want here.)
 if ! build_image; then
+  REVERT_REASON="$(build_failure_reason)"
+  log_build_resources
   if [ "$BUMPED" = 1 ]; then
-    log "⚠ build FAILED with the newly adopted organ pins — an incompatible constructor release."
+    log "⚠ build FAILED with the newly adopted organ pins."
+    log "  reason: ${REVERT_REASON:-unknown (see the build output above)}"
     log "  Restoring the pins committed on main and rebuilding ONCE."
     git -C "$REPO" reset --hard origin/main 2>&1 | tee -a "$LOG"
     if ! build_image; then
@@ -245,7 +275,41 @@ fi
 # writes, the uid-1001 container only reads, same mechanism as <id>.log and <id>.status.
 # One file, overwritten per deploy — latest wins, no history, no growth.
 if [ "${REVERTED_ADOPTION:-0}" = 1 ]; then
-  log "⚠ organ verdicts NOT published — the adopted pins were reverted; keeping the previous file"
+  # Previously this DISCARDED the staged verdicts and kept the last deploy's file. The
+  # intent was honest — never publish "adopted 1.14.0" for pins the build threw away — but
+  # the effect was that a reverted adoption is INDISTINGUISHABLE on the panel from "no
+  # deploy has run": a bare `v1.8.1 → v1.14.0` arrow with no explanation. An operator then
+  # sees organs that never update and nothing anywhere saying why, which is exactly the
+  # invisible-failure pattern this project keeps paying for.
+  #
+  # So: rewrite each ADOPTED verdict as `reverted`, carrying the build's own failure line,
+  # and publish that. The panel reports the version that was tried and why it was rolled
+  # back. Verdicts that were already `held-back` pass through untouched — the resolver
+  # refused those before the build ever ran, so the revert says nothing about them.
+  if [ -s "$VERDICT_STAGE" ] && command -v docker >/dev/null 2>&1; then
+    REVERT_REASON="${REVERT_REASON:-the image build failed with this version; the committed pin was restored}" \
+    docker run --rm -i -e REVERT_REASON node:22-alpine node -e '
+      let raw = ""; process.stdin.on("data", d => raw += d).on("end", () => {
+        try {
+          const v = JSON.parse(raw);
+          const list = Array.isArray(v) ? v : (v.verdicts ?? []);
+          const out = list.map(x => x && x.outcome === "adopted"
+            ? { ...x, outcome: "reverted", to: x.from, note: process.env.REVERT_REASON }
+            : x);
+          process.stdout.write(JSON.stringify(Array.isArray(v) ? out : { ...v, verdicts: out }));
+        } catch { process.stdout.write(raw); }
+      });
+    ' <"$VERDICT_STAGE" >"$VERDICT_STAGE.rev" 2>/dev/null && mv -f "$VERDICT_STAGE.rev" "$VERDICT_STAGE"
+  fi
+  if [ -s "$VERDICT_STAGE" ]; then
+    VERDICT_TMP="$(mktemp "$STATE_DIR/organ-verdicts.XXXXXX")"
+    cat "$VERDICT_STAGE" >"$VERDICT_TMP"
+    chmod 0644 "$VERDICT_TMP"
+    mv -f "$VERDICT_TMP" "$STATE_DIR/organ-verdicts.json"
+    log "→ organ verdicts published as REVERTED — the panel will say the adoption was rolled back"
+  else
+    log "⚠ adoption reverted but no verdicts to rewrite — keeping the previous file"
+  fi
   rm -f "$VERDICT_STAGE"
 elif [ -s "$VERDICT_STAGE" ]; then
   # temp+rename INSIDE the state dir: atomic on the same filesystem, so a reader never sees

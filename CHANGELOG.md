@@ -9,6 +9,45 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.5.1] — 2026-12-28
+
+### Fixed — a reverted organ adoption was invisible, so "organs never update" had no explanation
+
+The admin panel showed `Codex v1.8.1 → v1.14.0` and `Khronoton v0.31.0 → v0.37.1` with no
+reason, deploy after deploy, while Pythia itself updated fine. Reproducing the deploy's exact
+container showed the resolver adopts BOTH organs, the image builds clean, and the built image
+really does contain codex 1.14.0 and khronoton-core 0.37.1 — so the pipeline is correct.
+
+What the panel was showing is the deploy's REVERT path: if the image build fails with the
+newly adopted pins, the deploy restores the committed pins (`^1.8.1`, `^0.31.0`), rebuilds,
+and ships. Pythia updates; the organs silently fall back. That behaviour is deliberate and
+right — a constructor's broken release must never hold Pythia's releases hostage — but it
+DISCARDED the staged verdicts, on the reasoning that publishing "adopted 1.14.0" for pins the
+build threw away would be a lie.
+
+The effect was worse than the lie it avoided: a reverted adoption became indistinguishable
+from "no deploy has ever run". A bare arrow, no reason, nothing in the panel pointing at the
+build. The same invisible-failure pattern as the silent 413s in v3.4.2.
+
+Now a revert REWRITES each `adopted` verdict as `reverted`, carrying the build's own failure
+line, and publishes it. `OrganHeldBack` gains `kind: "held-back" | "reverted"` and the panel
+words them differently, because they have different causes and different fixes:
+
+- `held-back` — the RESOLVER refused it before the build ran. Deterministic; the constructor
+  has to fix it. "not adopted on purpose" is accurate.
+- `reverted`  — it resolved and installed fine and the IMAGE BUILD failed. On this box that
+  has been intermittent (one deploy adopted khronoton, the next did not), which points at the
+  build host rather than the release. Reporting it as deliberate sent the operator to the
+  wrong team.
+
+The deploy also now extracts the most specific line from a failed build — an OOM kill or a
+full disk wins over the `tsc` errors it caused — and logs `df`/`free` at the moment of
+failure, so an intermittent build failure identifies itself instead of needing a reproduction.
+
+**This lands one deploy late.** The scan script snapshots the deployer before `git reset`, so
+the deploy that ships this release still runs the PREVIOUS script. The deploy after it is the
+first that can report a revert.
+
 ## [3.5.0] — 2026-12-28
 
 ### Changed — batch delivery has a SPECIFIED, DERIVED upper limit instead of discovered ones

@@ -1274,9 +1274,19 @@ function verRow(label, sub, installed, available, updateAvailable, heldBack) {
     // textContent only, never innerHTML: `reason` is npm's own output, verbatim.
     // (`|| available` is belt-and-braces: the server only sends a `target` that equals
     // `available`, or sends no verdict at all.)
+    //
+    // Two different verdicts render here and they must NOT read alike. `held-back` is a
+    // resolver refusal — deterministic, the constructor has to fix it, "on purpose" is
+    // accurate. `reverted` means it installed fine and the IMAGE BUILD then failed, so
+    // the deploy restored the committed pin; on this box that has been intermittent, and
+    // telling the operator it was "on purpose" sends them after the wrong team. That
+    // wording cost a diagnostic round-trip on 2026-12-28.
     const held = document.createElement("span");
     held.className = "deploy-uptodate deploy-uptodate--unreachable";
-    held.textContent = `v${heldBack.target || available} not adopted on purpose — ${heldBack.reason}`;
+    held.textContent =
+      heldBack.kind === "reverted"
+        ? `v${heldBack.target || available} adopted then ROLLED BACK — the image build failed: ${heldBack.reason}`
+        : `v${heldBack.target || available} not adopted on purpose — ${heldBack.reason}`;
     badges.appendChild(held);
   } else if (available && updateAvailable) {
     const arrow = document.createElement("span");

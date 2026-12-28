@@ -37,6 +37,19 @@ export const ORGAN_PACKAGES: readonly OrganPackage[] = [
  */
 export interface OrganHeldBack {
   /**
+   * WHY the row is not running `target`, and the two cases are not interchangeable.
+   *
+   * `held-back` — the RESOLVER refused it before the image was ever built: an
+   * unsatisfiable peer range or similar. Deterministic, and the constructor has to fix it.
+   *
+   * `reverted`  — it resolved and installed fine, the IMAGE BUILD then failed, and the
+   * deploy restored the committed pin and rebuilt. On this box that has been INTERMITTENT
+   * (one deploy adopted khronoton, the next did not), which points at the build host
+   * rather than the release. Calling this "not adopted on purpose" is a false diagnosis
+   * and sends the operator after the wrong team, which is why it is a separate kind.
+   */
+  kind: "held-back" | "reverted";
+  /**
    * The version that was refused — what the row would otherwise just point an arrow at.
    * Always the version the row ADVERTISES (`available`), never an older one the reason
    * was really about; `null` only when the registry is unreachable. See `heldBackFor`.
@@ -169,13 +182,33 @@ function heldBackFor(
   available: string | null,
 ): OrganHeldBack | null {
   const verdict = verdicts.find((v) => v.pkg === pkg);
-  if (!verdict || verdict.outcome !== "held-back") return null;
-  if (typeof verdict.to === "string" && verdict.to === installed) return null;
+  if (!verdict) return null;
+  const kind =
+    verdict.outcome === "held-back"
+      ? ("held-back" as const)
+      : verdict.outcome === "reverted"
+        ? ("reverted" as const)
+        : null;
+  if (kind === null) return null;
+  // A `reverted` verdict records `to` as the pin the build fell BACK to, which is the
+  // installed version — so the held-back path's "the verdict reached what is installed,
+  // therefore it adopted" shortcut must not apply to it.
+  if (kind === "held-back" && typeof verdict.to === "string" && verdict.to === installed) {
+    return null;
+  }
   const recorded = typeof verdict.target === "string" ? cleanReason(verdict.target) : "";
   const target = recorded !== "" ? recorded : null;
   if (available !== null && target !== available) return null;
   const note = typeof verdict.note === "string" ? cleanReason(verdict.note) : "";
+  if (kind === "reverted") {
+    return {
+      kind,
+      target,
+      reason: note !== "" ? note : "the image build failed with this version",
+    };
+  }
   return {
+    kind,
     target,
     reason: note !== "" ? note : "the published release does not resolve against this build",
   };
