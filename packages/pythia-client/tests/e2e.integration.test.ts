@@ -130,7 +130,14 @@ describe("PythiaClient e2e over the in-process gateway", () => {
         return nodeJson({ hashes: { "0": { height: 110, hash: "h" } } });
       }
       // /poll — key mined at height 100 → depth 10 → final at finalityDepth 6.
-      return nodeJson({ "rk-a": { reqKey: "rk-a", blockHeight: 100 } });
+      // chainweb returns the inclusion height under `metaData.blockHeight`, NOT at
+      // the top level. This stub is the NODE, so it must carry the node's real
+      // shape: a top-level `blockHeight` here is what let the 2026-12-28 poll bug
+      // pass three separate test suites. Pythia's OWN response does expose a
+      // top-level `blockHeight` — that is the assertion below, and is correct.
+      return nodeJson({
+        "rk-a": { reqKey: "rk-a", metaData: { blockHeight: 100 } },
+      });
     });
     const client = buildClient(app);
 
