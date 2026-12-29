@@ -21,11 +21,25 @@ const KEY_A = "reqkey-a";
 const KEY_B = "reqkey-b";
 const FINALITY = 6;
 
-/** A chainweb poll response keying each mined key to its inclusion height. */
+/**
+ * A chainweb poll response keying each mined key to its inclusion height.
+ *
+ * `blockHeight` sits under `metaData`, which is WHERE CHAINWEB ACTUALLY PUTS IT.
+ * This fixture previously placed it at the top level — the same wrong assumption
+ * the production code made — so the suite could never catch the mismatch. The
+ * result: `depth` was always 0, no key was ever `final`, the mempool observer
+ * held every request key as pending for its full 5-day window and re-polled all
+ * of them every 15 s in ONE request, and the batch filler re-sent legs that were
+ * already on chain. A StoaChain node was OOM-killed three times on 2026-12-28.
+ *
+ * A mock is a claim about someone else's API. This one was wrong, and because the
+ * code under test shared the error, the two agreed with each other and not with
+ * the chain. Do not "simplify" this back to a top-level field.
+ */
 function poll(records: Record<string, number>): Response {
   const body: Record<string, unknown> = {};
   for (const [key, blockHeight] of Object.entries(records)) {
-    body[key] = { reqKey: key, result: { status: "success" }, blockHeight };
+    body[key] = { reqKey: key, result: { status: "success" }, metaData: { blockHeight } };
   }
   return new Response(JSON.stringify(body), {
     status: 200,

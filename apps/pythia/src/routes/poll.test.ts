@@ -34,7 +34,10 @@ function appWith(fetchImpl: typeof fetch): Hono {
 function poll(records: Record<string, number>): Response {
   const body: Record<string, unknown> = {};
   for (const [key, blockHeight] of Object.entries(records)) {
-    body[key] = { reqKey: key, result: { status: "success" }, blockHeight };
+    // `metaData.blockHeight` — where chainweb actually puts it. This fixture also
+    // had it at the top level, matching the bug in the production read rather
+    // than the chain. See the note in src/reads/poll.test.ts.
+    body[key] = { reqKey: key, result: { status: "success" }, metaData: { blockHeight } };
   }
   return new Response(JSON.stringify(body), {
     status: 200,

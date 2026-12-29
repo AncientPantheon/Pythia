@@ -44,7 +44,18 @@ function cutPath(host: string): string {
 }
 
 /** Shape of the chainweb poll response: request-key-keyed inclusion records. */
-type PollResponse = Record<string, { blockHeight?: number } | undefined>;
+/**
+ * Chainweb's `/poll` body: `{ "<requestKey>": CommandResult }`.
+ *
+ * The inclusion height is at `metaData.blockHeight`, NOT at the top level. Reading
+ * it from the top level — which this type previously declared — makes every key
+ * look unmined forever, with consequences far outside this file: see
+ * {@link pollConfirmations}.
+ */
+type PollResponse = Record<
+  string,
+  { metaData?: { blockHeight?: number } | null } | undefined
+>;
 
 /** Shape of the chainweb cut response we read the per-chain height from. */
 interface CutResponse {
@@ -171,7 +182,13 @@ export async function pollConfirmations(
 
   const results: Record<string, PollKeyResult> = {};
   for (const key of input.requestKeys) {
-    const txBlockHeight = keyed[key]?.blockHeight;
+    // `metaData.blockHeight`, not a top-level `blockHeight`. Getting this wrong
+    // is not a cosmetic parsing slip: it silently turns every mined key into a
+    // permanently-pending one, and three separate loops are built on the answer.
+    // On 2026-12-28 it kept 5 days of request keys in a 15-second re-poll and
+    // OOM-killed a StoaChain node three times. See the fixture note in
+    // poll.test.ts.
+    const txBlockHeight = keyed[key]?.metaData?.blockHeight;
     const depth =
       txBlockHeight === undefined ? 0 : Math.max(0, height - txBlockHeight);
     const status = depth >= input.finalityDepth ? "final" : "pending";

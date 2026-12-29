@@ -530,10 +530,28 @@ describe("BatchStore — pruning completed batches", () => {
   it("prune() leaves a freshly created unfinalized batch alone", () => {
     // Chunked ingestion means an unfinalized batch is the NORMAL state mid-upload; the
     // retirement window must only catch genuinely abandoned ones.
-    const store = new BatchStore({ filePath: path() });
+    // FIXED clock, not Date.now(). This test used to read the wall clock AFTER
+    // create()+append(), so any millisecond those writes took made the stored
+    // `created_at` older than the cutoff and the batch was pruned — a race that
+    // fired intermittently and got likelier as the append path grew more work.
+    // The intent is a boundary assertion, not a timing one.
+    const createdAt = Date.UTC(2026, 11, 29, 0, 0, 0);
+    const store = new BatchStore({ filePath: path(), now: () => createdAt });
     const batchId = store.create(1);
-    store.append(batchId, [{ cmd: leg("still-being-uploaded") }]);
-    const createdAt = Date.now();
+    // The envelope's creationTime must come from the SAME clock as the store, or
+    // the expiry door reads it as beyond the 48 h ceiling and refuses the append.
+    store.append(batchId, [
+      {
+        // The ENVELOPE object, matching `leg()` — `expiryOf` reads `cmd.cmd`, so a
+        // bare JSON string here is an unreadable TTL and the chunk is refused.
+        cmd: {
+          cmd: JSON.stringify({
+            payload: "still-being-uploaded",
+            meta: { creationTime: Math.floor(createdAt / 1000), ttl: 172_800 },
+          }),
+        },
+      },
+    ]);
 
     expect(store.prune(createdAt + ABANDONED_BATCH_TTL_MS - 1)).toBe(0);
 

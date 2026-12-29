@@ -648,6 +648,43 @@ describe("BatchFiller", () => {
     expect([...perTarget.values()]).toEqual([2, 2, 2, 2]);
   });
 
+  it("marks a leg MINED when the node says it is already on chain, instead of re-offering it forever", async () => {
+    // The 2026-12-28 StoaChain incident. A leg already on chain was re-offered
+    // indefinitely: the node answered "Transaction already exists on chain", the
+    // filler read that as a delivery failure, struck the target, requeued the leg
+    // and tried again — 3 attempts 15 s apart, every hour. The node operator
+    // measured exactly that signature before the node was OOM-killed.
+    //
+    // Already on chain IS the goal. Mark it mined and stop.
+    // The DRAINABLE double, not `makeBatches`: the real `markMined` DELETES the
+    // row, so a mined leg can never be re-read. A stub that merely records the
+    // call cannot show that the second tick re-offers nothing, which is the
+    // whole claim.
+    const { batches } = makeDrainableBatches(1);
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({
+      accepted: 0,
+      keys: null,
+      failure: "status 400: Validation failed: Transaction already exists on chain",
+      alreadyOnChain: true,
+    }));
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+    await filler.tick();
+
+    expect(batches.markMined).toHaveBeenCalledWith("b1", 0);
+    expect(batches.requeue).not.toHaveBeenCalled();
+    // One offer only. A second tick must not re-offer it.
+    expect(submitFn).toHaveBeenCalledTimes(1);
+  });
+
   it("stands a DEAD node down after a run of failures, so it cannot eat the whole batch", async () => {
     // Placement prefers a target other than the item's own prior `targetId`, and
     // a never-placed item has none — so every item of a FRESH batch resolves to

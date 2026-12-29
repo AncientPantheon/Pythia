@@ -71,6 +71,22 @@ export interface MempoolObserverOptions {
 }
 
 const DEFAULT_PILING_UP_AFTER_MS = 5 * 60_000;
+
+/**
+ * Most request keys in ONE `/poll` to a node.
+ *
+ * The tick used to send every unresolved key in a single request. On 2026-12-28
+ * a StoaChain operator measured 117 KB bodies (~2,560 keys) every 15 s against
+ * one node, with ~3 responses a minute over 50 KB; that node's memory reached
+ * its 12 GB cap and it was OOM-killed three times in a day, while the siblings
+ * we were not using sat at ~1 GB.
+ *
+ * The root cause was separate (we read `blockHeight` from the wrong field, so
+ * nothing ever resolved — see reads/poll.ts), but an unbounded request is
+ * unbounded regardless: one busy day rebuilds the same shape. 100 is the figure
+ * the node operator asked for.
+ */
+export const MAX_KEYS_PER_POLL = 100;
 const DEFAULT_INTERVAL_MS = 15_000;
 
 /**
@@ -113,11 +129,19 @@ export class MempoolObserver {
       return;
     }
 
-    let outcomes = new Map<string, { final: boolean; blockHeight?: number }>();
-    try {
-      outcomes = await this.poll(keys);
-    } catch {
-      outcomes = new Map();
+    // Chunked, and SEQUENTIALLY: the point is to stop handing one node a huge
+    // body, which firing every chunk at once would not achieve. A failing chunk
+    // costs only its own keys — they simply stay unresolved until the next tick,
+    // which is the same outcome as a failed whole-poll but for 100 keys rather
+    // than thousands.
+    const outcomes = new Map<string, { final: boolean; blockHeight?: number }>();
+    for (let i = 0; i < keys.length; i += MAX_KEYS_PER_POLL) {
+      const chunk = keys.slice(i, i + MAX_KEYS_PER_POLL);
+      try {
+        for (const [k, v] of await this.poll(chunk)) outcomes.set(k, v);
+      } catch {
+        // leave this chunk unresolved; the next tick retries it
+      }
     }
 
     const now = this.clock();

@@ -385,6 +385,18 @@ export class BatchFiller {
           this.batches.markPlaced(batchId, item.index, key, target.id);
           this.placements.record(key, [{ targetId: target.id, url: target.url, pool: target.pool }]);
         });
+      } else if (result.alreadyOnChain) {
+        // Not a failure: the leg has ARRIVED, which is the whole goal. Treated as
+        // a generic failure it looked like a delivery error, so this loop struck
+        // the target, left the row queued and re-offered it — 3 attempts 15 s
+        // apart, every hour, forever. A StoaChain node operator measured exactly
+        // that signature on 2026-12-28 before the node was OOM-killed.
+        //
+        // The target answered, so its strike count resets like any other answer,
+        // and the item is plainly not poisoned.
+        strikes.set(target.id, 0);
+        this.itemStrikes.delete(itemKey);
+        this.batches.markMined(batchId, item.index);
       } else {
         // Left queued and reconsidered next tick. One strike against this
         // target; only a RUN of them stands it down (see `strikes`). The ITEM is

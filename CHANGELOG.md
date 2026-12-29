@@ -9,6 +9,52 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.5.2] — 2026-12-29
+
+### Fixed — we read `blockHeight` from the wrong field and hammered a StoaChain node until it died
+
+Reported by the StoaChain operator, confirmed here from source. **Our bug, our fault.**
+slave-001 was OOM-killed three times on 2026-12-28 (11:17, 17:44, 22:06 UTC) while its unused
+siblings sat at ~1 GB.
+
+`reads/poll.ts` read `blockHeight` from the TOP of each poll record. Chainweb returns it under
+`metaData.blockHeight`. The consequence chain, every link confirmed:
+
+    poll.ts reads the wrong field  ->  txBlockHeight always undefined
+      ->  depth always 0  ->  status always "pending", never "final"
+      ->  index.ts's `final: v.status === "final"` always false
+      ->  the observer never marks a key "mined"
+      ->  mempoolObserver.ts's `status !== "mined"` filter excludes NOTHING
+      ->  every request key placed in the last 5 days re-polled every 15 s, in ONE request
+      ->  and the batch filler never sees a leg mined, so it re-sends legs already on chain
+
+Measured by the operator: 117 KB poll bodies (~2,560 keys) every 15 s, ~3 responses a minute
+over 50 KB, and already-mined transactions re-sent 3 times 15 s apart every hour — which is
+exactly our ITEM_STRIKES=3 cleared by the hourly prune.
+
+**The tests could never have caught it.** Both poll fixtures — `reads/poll.test.ts` and
+`routes/poll.test.ts` — built `{ reqKey, result, blockHeight }` with the height at the top
+level, encoding the same misunderstanding as the code. The mock and the code agreed with each
+other and not with the chain. Both fixtures now use the real shape.
+
+Three fixes:
+
+1. **Read `metaData.blockHeight`.** Deliberately no fallback to the top-level field: a
+   tolerant read would let a future wrong fixture pass again.
+2. **"Transaction already exists on chain" is now a success, not a failure.** It was reported
+   as a generic failure, so the filler struck the target, requeued the leg and re-offered it
+   forever. Already on chain IS the goal — the item is marked mined and never re-sent.
+3. **The poll is chunked at 100 keys**, sequentially. The root-cause fix removes most of the
+   volume, but an unbounded request is unbounded regardless; one busy day would rebuild the
+   same shape.
+
+### Fixed — a flaky prune test
+
+`prune() leaves a freshly created unfinalized batch alone` read the wall clock AFTER
+`create()`+`append()`, so any elapsed millisecond put the stored `created_at` behind the
+cutoff and the batch was pruned. It fired intermittently and grew likelier as the append path
+gained work. Now on an injected fixed clock — the assertion is about a boundary, not timing.
+
 ## [3.5.1] — 2026-12-28
 
 ### Fixed — a reverted organ adoption was invisible, so "organs never update" had no explanation

@@ -14,7 +14,25 @@ export interface TargetSubmitResult {
   accepted: number;
   keys: string[] | null;
   failure?: string;
+  /**
+   * The node refused because the transaction is ALREADY ON CHAIN.
+   *
+   * Distinguished from every other failure because it is not one: the leg has
+   * arrived, which is the entire goal. Reported as a plain `failure` it looked
+   * like a delivery error, so `BatchFiller` struck the target, requeued the leg
+   * and re-offered it — 3 attempts 15 s apart, every hour, forever. A StoaChain
+   * node operator measured exactly that signature on 2026-12-28.
+   */
+  alreadyOnChain?: boolean;
 }
+
+/**
+ * Chainweb's wording for "this is already mined". Matched loosely (case-
+ * insensitive, substring) because it arrives inside a larger validation message
+ * and we would rather catch a reworded variant than re-offer a mined
+ * transaction forever.
+ */
+const ALREADY_ON_CHAIN = /already exists on chain/i;
 
 /**
  * Submit a shard of already-caller-signed `cmds` to one chainweb target's
@@ -50,6 +68,7 @@ export async function submitShardToTarget(
         accepted: 0,
         keys: null,
         failure: `status ${response.status}: ${text}`,
+        ...(ALREADY_ON_CHAIN.test(text) ? { alreadyOnChain: true } : {}),
       };
     }
 

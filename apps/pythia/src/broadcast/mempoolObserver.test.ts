@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PLACEMENT_RETENTION_MS } from "./db.js";
 import { PlacementStore, type PlacementRecord } from "./placements.js";
-import { MempoolObserver } from "./mempoolObserver.js";
+import { MempoolObserver, MAX_KEYS_PER_POLL } from "./mempoolObserver.js";
 
 const tmpDirs: string[] = [];
 function placements(): PlacementStore {
@@ -255,5 +255,46 @@ describe("MempoolObserver cache eviction", () => {
 
     expect(observer.lookup("rk-mined")?.status).toBe("mined");
     expect(observer.lookup("rk-mined")?.blockHeight).toBe(11);
+  });
+});
+
+/**
+ * Regression for the 2026-12-28 StoaChain node incident.
+ *
+ * Every tick sent EVERY unresolved request key in ONE /poll. With the
+ * blockHeight bug keeping 5 days of keys unresolved, the node operator measured
+ * single requests of 117 KB (~2,560 keys) every 15 s, and ~3 responses a minute
+ * over 50 KB. The node's memory climbed to its 12 GB cap and it was OOM-killed
+ * three times in a day while its unused siblings sat at ~1 GB.
+ *
+ * The blockHeight fix removes most of the volume, but an unbounded request is
+ * still an unbounded request: one busy day would rebuild the same shape. The
+ * poll is now chunked.
+ */
+const NOW_MS = Date.UTC(2026, 11, 29, 0, 0, 0);
+
+describe("MempoolObserver — the poll is chunked, never one giant request", () => {
+  it("splits a large key set into bounded chunks instead of one request", async () => {
+    const placed = Object.fromEntries(
+      Array.from({ length: 250 }, (_, i) => [
+        `rk-${i}`,
+        { placedAt: new Date(NOW_MS).toISOString(), placements: [{ targetId: "t", url: "u", pool: "upload" }] },
+      ]),
+    );
+    const sizes: number[] = [];
+    const observer = new MempoolObserver({
+      placements: { all: () => placed, prune: () => 0 } as never,
+      poll: async (keys) => {
+        sizes.push(keys.length);
+        return new Map();
+      },
+      clock: () => NOW_MS,
+    });
+
+    await observer.tick();
+
+    expect(sizes.length).toBeGreaterThan(1);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(MAX_KEYS_PER_POLL);
+    expect(sizes.reduce((a, b) => a + b, 0)).toBe(250);
   });
 });
