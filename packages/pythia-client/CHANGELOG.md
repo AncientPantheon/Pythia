@@ -2,6 +2,23 @@
 
 All notable changes to `@ancientpantheon/pythia-client` are documented here.
 
+## 3.3.0 — 2026-12-31
+
+**`PollKeyResult.status` gained a third value: `"expired"`.** Chainweb v3.3.0-stoa1 reports
+a transaction whose TTL elapsed while it was in no block as a `TxExpired` failure, and
+Pythia now surfaces that rather than reporting it as merely `pending`. Such a key can NEVER
+be mined, so the point of the new value is that a caller STOPS WAITING on it.
+
+⚠️ **Potentially build-breaking, narrowly.** If you switch on `status` without an
+exhaustiveness check, nothing changes for you at compile time and `expired` behaves as "not
+final" — which is exactly the endless wait the value exists to end, so you should still
+handle it. If you have an exhaustive switch (a `default: assertNever(...)`), this will fail
+to compile until you add the case. Shipped as a MINOR because the type is widened on a
+RESPONSE, not on anything you pass in; call it out in review if you disagree.
+
+Handle it as terminal — rebuild and re-sign with a fresh TTL. Do not retry the same
+request key: a TTL lives inside the signed payload and cannot be extended by anyone.
+
 ## 3.2.0 — 2026-12-25
 
 **New: `client.broadcast(...)`.** A sibling to `client.send(...)` for pushing a large

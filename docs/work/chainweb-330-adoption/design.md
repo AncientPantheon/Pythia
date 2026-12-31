@@ -22,7 +22,7 @@ tests. This holds the commitment made in the incident reply.
 | 1 | `POST mempool/member` | replaces the presumed-lost GUESS | neutral (replaces guessing, not polling) |
 | 2 | `GET mempool/status` | replaces blind `NODE_MEMPOOL_CAPACITY` | +1 GET per target per tick, fail-safe |
 | 3 | `/local` `gasConsumed` | meter the REAL burn, not 0-or-ceiling | none |
-| 4 | `confirmationDepth`, `currentBlockHeight`, `TxExpired` | drop the `/cut` read; stop waiting on expired | **halves** `pollConfirmations` |
+| 4 | `confirmationDepth`, `currentBlockHeight`, `TxExpired` | read the cut ON DEMAND; stop waiting on expired | 1 request in the dominant case, 2 worst case (was always 2) |
 | 5 | `/poll` 413 `poll outputs too large` | halve the chunk; never retry same size | prevents a permanent 413 loop |
 | 6 | `/send` 400 not 500 | classify deterministic vs transient | fewer pointless retries |
 | 9 | error texts reworded | stop depending on one exact substring | prevents silent regression |
@@ -49,9 +49,32 @@ tests. This holds the commitment made in the incident reply.
 - **D1 — `status: "expired"` is a THIRD value**, not a flag on `pending`. The
   entire point is that callers stop waiting; anything that still reads as
   `pending` perpetuates the wait. Breaking-ish, so it is announced (R4).
-- **D2 — drop the `/cut` read only when `metaData.currentBlockHeight` is present.**
-  Absent (older node, unexpected shape) => fall back to the cut read exactly as
-  today. Request count is therefore <= today's in every case.
+- **D2 (AMENDED after review) — read `/cut` only when a key actually NEEDS a
+  height.** The first cut of this rule skipped the cut when any found record
+  carried `currentBlockHeight`, and claimed that halved the request count. It did
+  not: a chunk whose keys are ALL UNMINED comes back `{}`, so no tip is found and
+  the cut was dialled — yet `height` is only ever read for a MINED key, so the
+  answer was fetched and discarded. At ~0.49 legs/sec only ~7 legs mine per
+  15-second tick, so that was the dominant case, and it is exactly the defect
+  class a partner team had just written to us about: a question whose answer
+  nobody reads.
+  The rule is now stated ONCE, as a per-key plan, and consumed twice — by the cut
+  decision and by the depth computation — so the two cannot disagree.
+- **D2b (NEW after review) — when the record carries both heights, the
+  SUBTRACTION wins over the node's `confirmationDepth`.** The original preference
+  was mine and was under-defended. `confirmationDepth: 0` reproduces the
+  2026-12-28 incident link for link (depth always 0 -> never `final` -> never
+  mined -> re-poll forever AND re-send mined legs), and an absurdly HIGH value
+  makes a one-block-old tx read `final`, which makes the filler `markMined` — a
+  DELETE — on a leg that can still be orphaned. The real prize in 3.3.0 is
+  `currentBlockHeight`, because it removes a round trip; `confirmationDepth` buys
+  nothing extra when both heights are already in hand, so it is used only when it
+  saves a request. Trust surface follows value.
+  Deliberately NOT added: an upper bound on a node-supplied `confirmationDepth`.
+  Nothing in the record can justify a ceiling, and a constant one risks pinning a
+  genuinely deep tx below finality forever — which is the never-`final` failure
+  mode itself. Where a tip exists the subtraction already closes the high
+  direction.
 - **D3 — prefer `gasConsumed` over `gas` wherever gas is read**, including on
   FAILED results. This is what closes the 464x mint-farming vector honestly: a
   failed call that truly burned 5 gas meters 5, instead of either the whole

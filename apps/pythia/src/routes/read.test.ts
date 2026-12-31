@@ -156,31 +156,71 @@ describe("POST /stoachain/read dirty read", () => {
     expect(cmd.meta.gasLimit).toBe(42_000_000);
   });
 
+  /** The metering ceiling this route published for a given request body, with the
+   * OPERATOR's figure pinned at 42M. Read after the response so the route has run. */
+  async function meterCeilingFor(body: unknown): Promise<number | undefined> {
+    let seen: number | undefined;
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      await next();
+      seen = c.get("meteredGasCeiling");
+    });
+    registerRead(app, {
+      sources: { primary, fallback },
+      fetchImpl: vi.fn(async () => nodeOk({ ok: true })) as never,
+      readGasLimit: 42_000_000,
+    });
+    await post(app, body);
+    return seen;
+  }
+
   it("publishes the EFFECTIVE ceiling on the context, for both the override and the config default", async () => {
     // The metering middleware must reject a failed read whose reported burn equals
     // the ceiling that was actually DECLARED — that signature is how ~33,000
     // Stoicism was over-minted. The ceiling is resolved HERE (body override wins,
-    // uncapped, else config), so it is published HERE rather than re-derived in
-    // the meter: two copies of this rule would drift silently, and the meter would
-    // then reject at a ceiling no command ever carried.
-    async function ceilingFor(body: unknown): Promise<number | undefined> {
-      let seen: number | undefined;
-      const app = new Hono();
-      app.use("*", async (c, next) => {
-        await next();
-        seen = c.get("declaredGasLimit");
-      });
-      registerRead(app, {
-        sources: { primary, fallback },
-        fetchImpl: vi.fn(async () => nodeOk({ ok: true })) as never,
-        readGasLimit: 42_000_000,
-      });
-      await post(app, body);
-      return seen;
-    }
+    // else config), so it is published HERE rather than re-derived in the meter: two
+    // copies of this rule would drift silently, and the meter would then reject at a
+    // ceiling no command ever carried. A LOWER override is published as-is — it is
+    // genuinely the ceiling that command carried.
+    expect(await meterCeilingFor({ code: "(f)" })).toBe(42_000_000);
+    expect(await meterCeilingFor({ code: "(f)", gasLimit: 7_500_000 })).toBe(7_500_000);
+  });
 
-    expect(await ceilingFor({ code: "(f)" })).toBe(42_000_000);
-    expect(await ceilingFor({ code: "(f)", gasLimit: 7_500_000 })).toBe(7_500_000);
+  it("caps the PUBLISHED metering ceiling at the operator's figure, however high the caller declares", async () => {
+    // The caller may raise what we ASK the node for; it may never raise what we are
+    // willing to METER. The node that answers `gasConsumed` is handed `meta.gasLimit`
+    // inside the very command we send it, so it knows the ceiling exactly and can sit
+    // just below it: an uncapped 1e18 declaration plus a node answering
+    // 9e17 meters ~474,342,097 pondus against an honest read's ~10.8,
+    // and the beneficiary is the slot that served the read. The cap is what bounds
+    // that at the operator's own figure.
+    expect(await meterCeilingFor({ code: "(f)", gasLimit: 1_000_000_000_000_000_000 })).toBe(
+      42_000_000,
+    );
+  });
+
+  it("still sends the caller's own gasLimit to the node after the metering cap", async () => {
+    // The cap is a METERING bound, not a functional one. A caller who needs a bigger
+    // budget for an expensive read still gets it in meta.gasLimit — capping the
+    // command would silently change what the node executes.
+    let capturedBody: string | undefined;
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      capturedBody = init?.body as string;
+      return nodeOk({ ok: true });
+    });
+    const app = new Hono();
+    registerRead(app, {
+      sources: { primary, fallback },
+      fetchImpl: fetchImpl as never,
+      readGasLimit: 42_000_000,
+    });
+
+    await post(app, { code: "(f)", gasLimit: 1_000_000_000_000_000_000 });
+
+    const cmd = JSON.parse((JSON.parse(capturedBody!) as { cmd: string }).cmd) as {
+      meta: { gasLimit: number };
+    };
+    expect(cmd.meta.gasLimit).toBe(1_000_000_000_000_000_000);
   });
 
   it("honors a body gasLimit override over the config default", async () => {

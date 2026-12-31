@@ -1,7 +1,7 @@
 {
   "name": "@ancientpantheon/pythia",
-  "version": "3.5.2",
-  "description": "Pythia gateway service — the private Hono runtime that serves the pooled, failover-safe read API. Deployed, never published.",
+  "version": "3.6.0",
+  "description": "Pythia gateway service \u2014 the private Hono runtime that serves the pooled, failover-safe read API. Deployed, never published.",
   "private": true,
   "type": "module",
   "engines": {

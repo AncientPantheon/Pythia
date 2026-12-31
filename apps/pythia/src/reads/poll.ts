@@ -92,11 +92,9 @@ function finiteNumber(value: unknown): number | undefined {
 /**
  * The chain tip as reported BY THE NODE inside the poll response itself.
  *
- * When any found record carries it, the `/cut` read is skipped entirely: a
- * confirmation query costs one request instead of two. Every record in one
- * response is answered by one node against one cut, so the first usable value is
- * the response's tip. `undefined` means "not supplied" and is the signal to fall
- * back to the cut — never an error.
+ * Every record in one response is answered by one node against one cut, so the
+ * first usable value is the response's tip. `undefined` means "not supplied" and
+ * is the signal to fall back to the cut — never an error.
  */
 function tipFromPollResponse(keyed: PollResponse): number | undefined {
   for (const record of Object.values(keyed)) {
@@ -104,6 +102,93 @@ function tipFromPollResponse(keyed: PollResponse): number | undefined {
     if (tip !== undefined) return tip;
   }
   return undefined;
+}
+
+/**
+ * HOW one key's depth is to be answered. Stated ONCE and consumed twice: by the
+ * decision to dial `/cut` and by the arithmetic that produces `depth`. Two
+ * independent copies of this rule drift, and either drift is a defect — a
+ * request whose answer nobody reads, or a depth computed from a height nobody
+ * fetched.
+ */
+type DepthPlan =
+  | { via: "unmined" }
+  | { via: "subtraction"; blockHeight: number; tip: number }
+  | { via: "nodeDepth"; depth: number }
+  | { via: "cut"; blockHeight: number };
+
+/**
+ * Pick the evidence for one key's depth, strongest first.
+ *
+ * 1. No `blockHeight` → the tx is in NO block. Depth is 0, by definition, with no
+ *    height involved: the dominant case, since ~7 legs mine per 15 s tick on chain
+ *    0 and the observer polls 100 keys a chunk.
+ * 2. `blockHeight` AND a tip — this record's `currentBlockHeight`, else the
+ *    response's, since one node answered the whole response against one cut →
+ *    SUBTRACT.
+ * 3. `blockHeight` and `confirmationDepth` with no tip → the node's figure. This
+ *    is the ONLY case in which that field earns its place: it answers a depth we
+ *    would otherwise pay a `/cut` GET for.
+ * 4. Otherwise → the cut. The pre-3.3.0 fail-safe, for an older node or a shape
+ *    we have not observed (design D2); it must keep working forever.
+ *
+ * Why the SUBTRACTION outranks the node's own `confirmationDepth` (this ordering
+ * was inverted on 2026-12-31, and the inversion is the point): where both heights
+ * sit in the record, believing the node's figure saves NOTHING — no request is
+ * avoided — while accepting one unvalidated number in place of two we can
+ * cross-check. Both error directions are severe. Too low: `/poll` in 3.3.0 takes a
+ * `confirmationDepth` QUERY PARAMETER, so a build that echoes it rather than
+ * computing per record answers 0 on every record, and depth-always-0 means
+ * never-`final`, which means the observer never marks a key mined, which is the
+ * 2026-12-28 OOM link for link. Too high: nothing bounds the figure, so an absurd
+ * one declares a one-block-old tx settled — the hub and khronoton are told a tx is
+ * final and the filler's markMined DELETES the signed cmd of a leg that can still
+ * be orphaned. Trust follows value, and here the value is zero.
+ */
+function planDepth(
+  record: PollRecord | undefined,
+  responseTip: number | undefined,
+): DepthPlan {
+  const metaData = record?.metaData;
+  const blockHeight = finiteNumber(metaData?.blockHeight);
+  if (blockHeight === undefined) return { via: "unmined" };
+
+  const tip = finiteNumber(metaData?.currentBlockHeight) ?? responseTip;
+  if (tip !== undefined) return { via: "subtraction", blockHeight, tip };
+
+  const nodeDepth = finiteNumber(metaData?.confirmationDepth);
+  if (nodeDepth !== undefined) return { via: "nodeDepth", depth: nodeDepth };
+
+  return { via: "cut", blockHeight };
+}
+
+/**
+ * The depth the plan yields, floored at 0 on EVERY branch.
+ *
+ * The floor has always guarded the subtraction (a stale cut or a reorg can put a
+ * tx above the tip) and it guards the node's figure identically: a negative depth
+ * is nonsense that would reach Pythia's own public `/poll` contract and every
+ * consumer switching on it. No UPPER bound is applied to `nodeDepth`, because
+ * nothing in the record can justify one — the only honest ceiling is a tip, and
+ * when a tip exists the subtraction already wins. Inventing a constant ceiling
+ * would risk pinning a genuinely deep tx below finality forever, which is the
+ * never-`final` failure this file exists to prevent.
+ *
+ * `cutHeight` is `undefined` only when no key needed the cut, in which case no
+ * plan is `"cut"`; should those two ever drift, this answers depth 0 — `pending`,
+ * i.e. KEEP WAITING, the safe direction for a confirmation read.
+ */
+function depthFrom(plan: DepthPlan, cutHeight: number | undefined): number {
+  switch (plan.via) {
+    case "unmined":
+      return 0;
+    case "subtraction":
+      return Math.max(0, plan.tip - plan.blockHeight);
+    case "nodeDepth":
+      return Math.max(0, plan.depth);
+    case "cut":
+      return cutHeight === undefined ? 0 : Math.max(0, cutHeight - plan.blockHeight);
+  }
 }
 
 /** The HTTP status chainweb v3.3.0-stoa1 answers a `/poll` whose stored outputs
@@ -316,13 +401,23 @@ async function currentHeight(chainId: number, deps: PollDeps): Promise<number> {
  * PythiaPoolExhaustedError from dial(). `chainId` is validated (0-9, default 0)
  * — the caller validates the non-empty `requestKeys` array BEFORE calling.
  *
- * ONE or TWO reads, never more. Chainweb v3.3.0-stoa1 reports the tip in the poll
- * response's own `metaData.currentBlockHeight`, so the `/cut` read is dialled ONLY
- * when no found record supplies it. That is deliberately conditional rather than
- * removed: the cut path is the fail-safe for an older node or an unexpected shape,
- * and it must keep working. This read runs per observer tick against a fleet we
- * OOM-killed on 2026-12-28, so halving its request count is the point — do not
- * restore an unconditional `Promise.all([poll, cut])`.
+ * ONE read, or TWO when a key forces it — never more. The `/cut` GET is
+ * DEMAND-DRIVEN: it is dialled only when some requested key needs a depth the
+ * response itself cannot answer, i.e. a MINED key carrying neither a tip
+ * (`metaData.currentBlockHeight`, chainweb v3.3.0-stoa1) nor a
+ * `confirmationDepth`. An all-unmined chunk and a chunk whose records carry their
+ * own depths therefore cost ONE request; the fail-safe pre-3.3.0 chunk costs two.
+ * See {@link planDepth} for the single statement of that rule.
+ *
+ * The earlier version of this docblock claimed the adoption "halves" the read by
+ * skipping the cut whenever a record supplied the tip. It did not: in the dominant
+ * case — a 100-key chunk in which nothing mined, which is most chunks at ~7 legs
+ * per 15 s tick on chain 0 — the response is `{}`, no record supplies a tip, and
+ * the cut was fetched and then never read, because every key in it answers depth 0
+ * without a height. One wasted whole-graph GET per chunk per tick, against the
+ * fleet we OOM-killed on 2026-12-28. Ask only questions whose answers are read: do
+ * not restore an unconditional `Promise.all([poll, cut])`, and do not reintroduce
+ * a cut keyed on "did the response supply a tip" instead of "does a key need one".
  */
 export async function pollConfirmations(
   input: PollInput,
@@ -331,13 +426,23 @@ export async function pollConfirmations(
   const chainId = assertChainId(input.chainId);
 
   const keyed = await pollKeys(input.requestKeys, chainId, deps);
-  // Ask the node for the cut ONLY when the poll response did not already tell us
-  // where the tip is. Sequential on purpose: the second request must be skippable.
-  const nodeTip = tipFromPollResponse(keyed);
-  const height = nodeTip ?? (await currentHeight(chainId, deps));
+  const responseTip = tipFromPollResponse(keyed);
+  const plans = new Map(
+    input.requestKeys.map((key) => [key, planDepth(keyed[key], responseTip)] as const),
+  );
+  // Ask for the cut ONLY when some key's depth genuinely depends on it, and then
+  // ONCE for the whole batch — one node answered this response against one cut, so
+  // a per-key dial would ask the same question N times. Sequential on purpose: the
+  // second request has to be skippable, which a Promise.all could never be.
+  const cutHeight = [...plans.values()].some((plan) => plan.via === "cut")
+    ? await currentHeight(chainId, deps)
+    : undefined;
 
   const results: Record<string, PollKeyResult> = {};
-  for (const key of input.requestKeys) {
+  // Iterating the plans, not the input array: every requested key has exactly one
+  // plan, in request order, so no key can reach the loop without the rule having
+  // been applied to it.
+  for (const [key, plan] of plans) {
     // `metaData.blockHeight`, not a top-level `blockHeight`. Getting this wrong
     // is not a cosmetic parsing slip: it silently turns every mined key into a
     // permanently-pending one, and three separate loops are built on the answer.
@@ -345,8 +450,7 @@ export async function pollConfirmations(
     // OOM-killed a StoaChain node three times. See the fixture note in
     // poll.test.ts.
     const record = keyed[key];
-    const metaData = record?.metaData;
-    const txBlockHeight = finiteNumber(metaData?.blockHeight);
+    const txBlockHeight = finiteNumber(record?.metaData?.blockHeight);
     // Expiry is only ever read for a key that is in NO block. An inclusion height
     // outranks any error type: a tx that is on chain IS on chain, whatever the
     // node calls its outcome, and inclusion height is the authority this file
@@ -355,20 +459,8 @@ export async function pollConfirmations(
       results[key] = { status: "expired", depth: 0 };
       continue;
     }
-    // Prefer the node's own `confirmationDepth` over our subtraction: it is
-    // computed against the cut the answering node actually has, whereas our
-    // figure mixes a tip and a height that may come from two different reads.
-    // Both branches are floored at 0. The subtraction always was; trusting the
-    // node's own figure must not quietly drop that floor, or a nonsensical
-    // negative depth reaches Pythia's OWN /poll contract and every consumer
-    // switching on it.
-    const depth =
-      txBlockHeight === undefined
-        ? 0
-        : Math.max(
-            0,
-            finiteNumber(metaData?.confirmationDepth) ?? height - txBlockHeight,
-          );
+    // The same plan the cut decision was made from, so the two cannot disagree.
+    const depth = depthFrom(plan, cutHeight);
     const status = depth >= input.finalityDepth ? "final" : "pending";
     const keyResult: PollKeyResult = { status, depth };
     if (txBlockHeight !== undefined) {

@@ -9,6 +9,102 @@ MUST equal the root `package.json`'s `version` (and, in turn, `packages/pythia-c
 Note: this is the **repo/service** changelog. The npm client's own change history lives in
 [`packages/pythia-client/CHANGELOG.md`](packages/pythia-client/CHANGELOG.md).
 
+## [3.6.0] — 2026-12-31
+
+### Added — Chainweb v3.3.0-stoa1's new read points, bounded so they cannot become the next incident
+
+StoaChain shipped the lanes that answer questions Pythia had been GUESSING at. The guessing
+is what generated the traffic that OOM-killed one of their nodes on 2026-12-28, so the
+danger in adopting them was doing it naively: "ask the node about every placed key" is 250
+extra POSTs every 15 s at a 25,000-leg backlog, which is worse than the bug. **The budget is
+the design.** Nothing added scales with the backlog.
+
+- **`mempool/member`** replaces the presumed-lost heuristic's verdict — but only as a
+  CONFIRMATION. The time threshold still proposes; the node confirms. `pending` SPARES the
+  leg (the whole value of the endpoint), `badlisted` requeues it to a different node, and
+  `unknown` is NOT evidence of loss — it explicitly includes "already in a block", so it
+  keeps today's verdict. Capped at `floor(500/100) = 5` POSTs per tick.
+- **`mempool/status`** replaces a blind `NODE_MEMPOOL_CAPACITY = 10,000` that subtracted only
+  the keys WE placed and was therefore blind to every other client. One GET per target per
+  tick; any failure falls back to the constant, because a node that cannot answer must not
+  become a node we refuse to use. The reading applies only to legs of the chain it was read
+  for — chainweb keeps one mempool per chain.
+- **`gasConsumed`** means a failed read meters what it actually cost instead of 0. On a
+  FAILURE it is rejected at or above the declared ceiling: that is the pre-3.3.0 signature
+  that over-minted ~33,000 Stoicism, not a measurement. Deliberate consequence: a genuine
+  out-of-gas abort is UNDER-metered, because we cannot tell it apart from a node charging
+  the ceiling, and under-metering harms nobody while over-metering mints real money.
+- **`TxExpired`** resolves to a new third `/poll` status (see BREAKING below). Such a key
+  used to look merely unmined and was re-polled every 15 s for FIVE DAYS.
+- **`?confirmationDepth` / `currentBlockHeight`** let a confirmation query answer from ONE
+  request instead of two in the dominant case.
+
+### Changed — poll volume is now independent of backlog size
+
+The observer polled EVERY unresolved key every 15 s. Chunking at 100 (v3.5.2) fixed the
+request BODY that spiked a node's memory, but the aggregate work asked of the node was
+unchanged: 250 POSTs per tick at 25,000 keys. A tick now polls at most
+`MAX_KEYS_PER_TICK` keys and ROTATES, so `R(K) <= 10 requests for every K` — 5 in the
+normal case, versus 250 before and unbounded growth in K.
+
+Rotation delays exactly one thing: learning that a key MINED or EXPIRED. `piling-up` is
+still computed from `placedAt` for every unresolved key on every tick, so no stuck key is
+hidden. The error direction is the safe one — a mined key keeps counting as occupying its
+node, so headroom is UNDER-estimated and the fleet is offered less, never more.
+
+### Fixed — five ways this could have hurt a node or lost a transaction
+
+Found by two adversarial review passes over the adoption itself.
+
+- **A `/cut` read was dialled for every chunk with no mined key, and never read.** `height`
+  is only used for a MINED key, so for an all-unmined chunk — the steady state of a draining
+  backlog — the answer was fetched and discarded. The cut is now demand-driven.
+- **The observer had no reentrancy guard**, while its sibling `BatchFiller` did. A tick
+  slower than its 15 s interval launched another over the same keys; against a node that
+  accepts connections and does not respond, ticks piled up unboundedly aimed at the node
+  that was already failing.
+- **A node's `confirmationDepth` overrode a subtraction from the same record, unvalidated.**
+  A value of 0 reproduces the 2026-12-28 incident chain link for link (never `final` ->
+  never mined -> re-poll forever AND re-send mined legs); an absurdly high one makes a
+  one-block-old transaction read `final`, which deletes it. The subtraction now wins
+  whenever the record carries both heights.
+- **A failed `mempool/member` query spared a convicted leg FOREVER.** With the lane wired
+  per-target, the only node that can answer is the suspect node, so an enabled-but-
+  unreachable target meant the leg was never requeued, never swept (placed rows are not),
+  and lost until the 7-day prune — strictly worse than not having the endpoint. Amnesty is
+  now bounded at 3 consecutive silent ticks.
+- **Four GUESSED error patterns could silently DELETE an undelivered transaction.**
+  `markMined` runs a DELETE, and `"duplicate transaction (already in mempool)"` is exactly
+  what a node says about its own pending map. Only the one OBSERVED wording, on a 4xx, may
+  destroy a row now; guesses stop re-offering but leave the row queued so the sweep reports
+  it honestly. A false "mined" is silent and unrecoverable; a false "expired-undelivered"
+  merely makes a caller re-sign work that landed. Wasteful beats silent.
+
+### Fixed — a metering over-count reachable from the request body
+
+The caller's `gasLimit` override is uncapped, and the node that reports `gasConsumed` can
+read the ceiling from the command we send it. Declaring `1e18` and reporting just below it
+metered ~474,000,000 pondus for ONE failed read. Metered gas is now clamped at the
+OPERATOR's ceiling on both the success and failure branches; the caller's override still
+reaches the node unchanged, because this is a metering bound, not a functional one.
+
+### Fixed — a latent boot crash that every test would have hidden
+
+Deriving the observer's per-tick cap from `MAX_PLACEMENTS_PER_TICK` created an ESM cycle
+(`batchFiller` already imports the observer and dereferences it at module scope). Under
+native ESM that TDZ-throws at boot; under vitest's lazy-getter transform it does not — green
+tests, dead container. The constant now lives in `batchStore.ts`, a leaf, and the fix was
+verified by importing the built output in BOTH orders under plain node, not by the suite.
+
+### BREAKING (narrow) — `/poll` can return a third status
+
+`PollKeyResult.status` was `"pending" | "final"`. It is now
+`"pending" | "final" | "expired"`. A consumer that switches on two values and has no
+exhaustiveness check keeps compiling and treats `expired` as "not final" — i.e. today's
+behaviour, waiting forever on a transaction that can never mine, which is the wait this
+status exists to END. A consumer with an exhaustive switch will fail to compile until it
+handles the new value. See `docs/HANDOFF-pythia-to-consumers-poll-expired.md`.
+
 ## [3.5.2] — 2026-12-29
 
 ### Fixed — we read `blockHeight` from the wrong field and hammered a StoaChain node until it died

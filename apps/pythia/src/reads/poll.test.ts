@@ -251,11 +251,14 @@ describe("pollConfirmations request budget (chainweb 3.3.0 metaData.currentBlock
     expect(urls).toHaveLength(1);
   });
 
-  it("prefers the node's confirmationDepth over the height subtraction when the two disagree", async () => {
-    // confirmationDepth is the node's own figure, computed against the cut it
-    // actually has. Deliberately contradicting the subtraction (150-100=50) proves
-    // we report the node's number rather than recomputing one from fields we
-    // merely happen to have.
+  it("reports the SUBTRACTION, not the node's confirmationDepth, when the record carries both heights", async () => {
+    // Deliberately contradictory record (150-100=50 vs the node's 7). Two numbers
+    // from the SAME record that we can cross-check beat one unvalidated number
+    // that silently overrides them, and when both heights are present the node's
+    // figure buys us nothing at all: no request is saved by believing it.
+    //
+    // This assertion was inverted on purpose. It previously expected 7, which is
+    // the preference the two tests below show to be dangerous in both directions.
     const { fetchImpl } = recordingFetch(() =>
       pollWithTip({
         [KEY_A]: { blockHeight: 100, currentBlockHeight: 150, confirmationDepth: 7 },
@@ -267,7 +270,52 @@ describe("pollConfirmations request budget (chainweb 3.3.0 metaData.currentBlock
       { primary, fallback, fetchImpl: fetchImpl as never },
     );
 
-    expect(out.results[KEY_A]).toEqual({ status: "final", depth: 7, blockHeight: 100 });
+    expect(out.results[KEY_A]).toEqual({ status: "final", depth: 50, blockHeight: 100 });
+  });
+
+  it("does not let a node confirmationDepth of 0 pin a mined key to pending — the 2026-12-28 incident, reproduced", async () => {
+    // THE headline. `/poll` in 3.3.0 takes a `confirmationDepth` QUERY PARAMETER;
+    // a build that echoes it instead of computing a per-record depth answers 0 on
+    // every record. Believing that reproduces the incident link for link: depth
+    // always 0 → never `final` → the observer never marks a key mined → every key
+    // re-polled every 15 s for its full 5-day window, while the filler re-sends
+    // legs that are already on chain. The record itself says 50 and 50 is right.
+    const { fetchImpl } = recordingFetch(() =>
+      pollWithTip({
+        [KEY_A]: { blockHeight: 100, currentBlockHeight: 150, confirmationDepth: 0 },
+      }),
+    );
+
+    const out = await pollConfirmations(
+      { requestKeys: [KEY_A], chainId: 0, finalityDepth: FINALITY },
+      { primary, fallback, fetchImpl: fetchImpl as never },
+    );
+
+    expect(out.results[KEY_A]).toEqual({ status: "final", depth: 50, blockHeight: 100 });
+  });
+
+  it("does not let an absurd node confirmationDepth declare a one-block-old tx final", async () => {
+    // The other direction, and the irreversible one. There is no ceiling on a
+    // node-supplied depth, so 877800 on a tx that is ONE block deep reads as
+    // settled: khronoton and the hub are told a tx is final, and the filler
+    // markMined DELETES the row and the signed cmd for a leg that can still be
+    // orphaned. KEY_B is the tx that is one block deep; KEY_A proves the reported
+    // figure is the record's 50 rather than the node's number even when the
+    // verdict would have been `final` either way.
+    const { fetchImpl } = recordingFetch(() =>
+      pollWithTip({
+        [KEY_A]: { blockHeight: 100, currentBlockHeight: 150, confirmationDepth: 877800 },
+        [KEY_B]: { blockHeight: 149, currentBlockHeight: 150, confirmationDepth: 877800 },
+      }),
+    );
+
+    const out = await pollConfirmations(
+      { requestKeys: [KEY_A, KEY_B], chainId: 0, finalityDepth: FINALITY },
+      { primary, fallback, fetchImpl: fetchImpl as never },
+    );
+
+    expect(out.results[KEY_A]).toEqual({ status: "final", depth: 50, blockHeight: 100 });
+    expect(out.results[KEY_B]).toEqual({ status: "pending", depth: 1, blockHeight: 149 });
   });
 
   it("clamps a negative confirmationDepth from the node to 0, as the computed path already does", async () => {
@@ -276,10 +324,12 @@ describe("pollConfirmations request budget (chainweb 3.3.0 metaData.currentBlock
     // depth is nonsense that would reach Pythia's OWN public /poll contract and
     // every consumer switching on it. Same guarantee whichever branch produced
     // the number.
+    //
+    // No `currentBlockHeight` in this fixture, deliberately: the floor must be
+    // asserted on the branch where the node's figure is actually USED. With a tip
+    // present the subtraction wins and the node's number never reaches the clamp.
     const { fetchImpl } = recordingFetch(() =>
-      pollWithTip({
-        [KEY_A]: { blockHeight: 100, currentBlockHeight: 150, confirmationDepth: -3 },
-      }),
+      pollWithTip({ [KEY_A]: { blockHeight: 100, confirmationDepth: -3 } }),
     );
 
     const out = await pollConfirmations(
@@ -408,6 +458,132 @@ describe("pollConfirmations TxExpired (chainweb 3.3.0)", () => {
     );
 
     expect(out.results[KEY_A]).toEqual({ status: "pending", depth: 0 });
+  });
+});
+
+/**
+ * Count the `/cut` GETs ONE pollConfirmations call dialled. The behaviour under
+ * test is a request COUNT against a partner's node, so the assertions are on the
+ * dialled URLs; an answer that happens to be right while a wasted whole-graph GET
+ * goes out is exactly the defect this block exists to catch.
+ */
+function cutCount(urls: string[]): number {
+  return urls.filter((u) => u.endsWith("/cut")).length;
+}
+
+describe("pollConfirmations dials /cut only when a key actually needs the height", () => {
+  it("dials NO cut for a chunk in which every key is unmined", async () => {
+    // The dominant case, and the headline. The observer polls in 100-key chunks,
+    // one call per chunk, while chain 0 mines only ~7 legs per 15 s tick: for a
+    // real backlog nearly EVERY chunk comes back `{}`. Each of those keys answers
+    // pending/0 with no arithmetic at all, yet the code still dialled `/cut` —
+    // which is not even chain-scoped, it returns the whole chain graph — and threw
+    // the answer away. One wasted request per chunk per tick against a fleet we
+    // OOM-killed on 2026-12-28 is the same defect class the partner team wrote to
+    // us about: a question whose answer nobody reads.
+    const { urls, fetchImpl } = recordingFetch((url) =>
+      url.endsWith("/cut") ? cut(0, 500) : poll({}),
+    );
+
+    const out = await pollConfirmations(
+      { requestKeys: [KEY_A, KEY_B], chainId: 0, finalityDepth: FINALITY },
+      { primary, fallback, fetchImpl: fetchImpl as never },
+    );
+
+    expect(cutCount(urls)).toBe(0);
+    expect(out.results[KEY_A]).toEqual({ status: "pending", depth: 0 });
+    expect(out.results[KEY_B]).toEqual({ status: "pending", depth: 0 });
+  });
+
+  it("dials NO cut when every found record carries its own confirmationDepth, and reports those depths", async () => {
+    // This is the ONE case where `confirmationDepth` earns its place: no tip is in
+    // the response, so the node's figure answers a depth we would otherwise pay a
+    // whole-graph `/cut` GET for. Nothing in this chunk can use a height, so no
+    // height may be requested — the skip is driven by what the keys NEED, not by
+    // whether the tip happened to be supplied alongside.
+    const { urls, fetchImpl } = recordingFetch((url) =>
+      url.endsWith("/cut")
+        ? cut(0, 500)
+        : pollWithTip({
+            [KEY_A]: { blockHeight: 100, confirmationDepth: 2 },
+            [KEY_B]: { blockHeight: 90, confirmationDepth: 9 },
+          }),
+    );
+
+    const out = await pollConfirmations(
+      { requestKeys: [KEY_A, KEY_B], chainId: 0, finalityDepth: FINALITY },
+      { primary, fallback, fetchImpl: fetchImpl as never },
+    );
+
+    expect(cutCount(urls)).toBe(0);
+    expect(out.results[KEY_A]).toEqual({ status: "pending", depth: 2, blockHeight: 100 });
+    expect(out.results[KEY_B]).toEqual({ status: "final", depth: 9, blockHeight: 90 });
+  });
+
+  it("DOES dial the cut for a mined key the node gave a blockHeight and nothing else", async () => {
+    // The fail-safe path (design D2) and the ONE case where the cut genuinely
+    // answers a question: an older node supplied an inclusion height but neither
+    // `confirmationDepth` nor `currentBlockHeight`, so the depth can come from
+    // nowhere else. Laziness must not strand this key at depth 0 — a key that
+    // never reaches finality is the 2026-12-28 failure mode by another road.
+    // KEY_B is mined ABOVE the cut height (a stale cut or a reorg): the computed
+    // branch has always floored at 0 and must keep doing so.
+    const { urls, fetchImpl } = recordingFetch((url) =>
+      url.endsWith("/cut") ? cut(0, 104) : poll({ [KEY_A]: 100, [KEY_B]: 110 }),
+    );
+
+    const out = await pollConfirmations(
+      { requestKeys: [KEY_A, KEY_B], chainId: 0, finalityDepth: FINALITY },
+      { primary, fallback, fetchImpl: fetchImpl as never },
+    );
+
+    expect(cutCount(urls)).toBe(1);
+    expect(out.results[KEY_A]).toEqual({ status: "pending", depth: 4, blockHeight: 100 });
+    expect(out.results[KEY_B]).toEqual({ status: "pending", depth: 0, blockHeight: 110 });
+  });
+
+  it("dials the cut exactly ONCE for a mixed chunk where only one key needs it", async () => {
+    // Demand-driven must not become per-key: a 100-key chunk with 40 bare-height
+    // keys owes the node one GET, not 40. One cut serves every key in the batch
+    // because one node answered the whole response against one cut.
+    const KEY_C = "reqkey-c";
+    const { urls, fetchImpl } = recordingFetch((url) =>
+      url.endsWith("/cut")
+        ? cut(0, 108)
+        : pollWithTip({
+            [KEY_A]: { blockHeight: 100 },
+            [KEY_B]: { blockHeight: 90, confirmationDepth: 9 },
+          }),
+    );
+
+    const out = await pollConfirmations(
+      { requestKeys: [KEY_A, KEY_B, KEY_C], chainId: 0, finalityDepth: FINALITY },
+      { primary, fallback, fetchImpl: fetchImpl as never },
+    );
+
+    expect(cutCount(urls)).toBe(1);
+    expect(out.results[KEY_A]).toEqual({ status: "final", depth: 8, blockHeight: 100 });
+    expect(out.results[KEY_B]).toEqual({ status: "final", depth: 9, blockHeight: 90 });
+    expect(out.results[KEY_C]).toEqual({ status: "pending", depth: 0 });
+  });
+
+  it("still reports an expired key in an otherwise-unmined chunk, and still dials no cut", async () => {
+    // The expired short-circuit happens before any depth arithmetic and the rest
+    // of the chunk is unmined, so nothing here has a use for a height. The
+    // terminal verdict must survive the laziness: reporting this key as `pending`
+    // is precisely what kept days of dead request keys in a 15 s re-poll loop.
+    const { urls, fetchImpl } = recordingFetch((url) =>
+      url.endsWith("/cut") ? cut(0, 500) : pollFailure(KEY_A, TX_EXPIRED),
+    );
+
+    const out = await pollConfirmations(
+      { requestKeys: [KEY_A, KEY_B], chainId: 0, finalityDepth: FINALITY },
+      { primary, fallback, fetchImpl: fetchImpl as never },
+    );
+
+    expect(cutCount(urls)).toBe(0);
+    expect(out.results[KEY_A]).toEqual({ status: "expired", depth: 0 });
+    expect(out.results[KEY_B]).toEqual({ status: "pending", depth: 0 });
   });
 });
 

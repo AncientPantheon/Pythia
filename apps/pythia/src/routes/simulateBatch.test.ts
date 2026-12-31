@@ -9,6 +9,9 @@ import {
   type SimulateBatchDeps,
 } from "./simulateBatch.js";
 import { MAX_RELAY_BODY_BYTES } from "./relay.js";
+// The weight the meter actually books off this route's attribution — imported so the
+// ceiling tests below can state the pondus arithmetic instead of asserting a bare gas number.
+import { pondus, CLASS_BASE } from "../pyth/pondus.js";
 import type { SourceConfig } from "../config/index.js";
 
 const primary: SourceConfig = {
@@ -756,5 +759,164 @@ describe("POST /stoachain/simulate-batch — the default concurrency", () => {
 
     expect(res.status).toBe(200);
     expect(peak).toBe(DEFAULT_SIMULATE_CONCURRENCY);
+  });
+});
+
+describe("POST /stoachain/simulate-batch — the metering ceiling is bounded by the OPERATOR", () => {
+  /** The operator's own figure, injected so no test touches disk. Production
+   * resolves it from `config.readGasLimit` exactly as `/stoachain/read` does. */
+  const OPERATOR_CEILING = 42_000_000;
+
+  /** A caller-signed cmd declaring `gasLimit`. The route forwards this STRING
+   * byte-for-byte and only READS the figure out of it. */
+  const cmdDeclaring = (gasLimit: number, nonce: string): string =>
+    JSON.stringify({ nonce, meta: { gasLimit, chainId: "0", sender: "" } });
+
+  /** What the meter would weigh this command at, from the gas the route attributed. */
+  const weigh = (slot: { gasUsed: number; responseBytes: number }): number =>
+    pondus({
+      classBase: CLASS_BASE.read,
+      gasUsed: slot.gasUsed,
+      responseBytes: slot.responseBytes,
+    });
+
+  it("refuses a FAILED command's gasConsumed once it reaches the OPERATOR's ceiling, not merely the caller's", async () => {
+    // THE HOLE THIS CLOSES. `meta.gasLimit` lives inside the caller's own signed
+    // cmd, so before this bound the ONLY ceiling a failed result was judged
+    // against was a number the caller chose — and this lane is gated, i.e. all of
+    // its traffic is KEYED, the minting path, up to MAX_SIMULATE_CMDS per request.
+    //
+    // Both figures are SAFE INTEGERS on purpose: 999999999999999999 parses to 1e18
+    // and a node echoing "the whole limit" would then compare EQUAL to the
+    // declaration and be caught by the existing `>= declared` rejection, testing
+    // nothing. REPORTED sits strictly BELOW DECLARED, so the old rejection cannot
+    // fire and only the operator bound stands between it and the ledger.
+    const DECLARED = 1_000_000_000_000;
+    const REPORTED = 999_999_999_999;
+    expect(Number.isSafeInteger(DECLARED)).toBe(true);
+    expect(Number.isSafeInteger(REPORTED)).toBe(true);
+    expect(REPORTED).toBeLessThan(DECLARED);
+    expect(DECLARED).toBeGreaterThan(OPERATOR_CEILING);
+
+    const body = { gas: DECLARED, gasConsumed: REPORTED, result: { status: "failure" } };
+    const fetchImpl = vi.fn(async () => nodeOk(body));
+    const harness = appWith(fetchImpl, { readGasLimit: OPERATOR_CEILING });
+
+    const res = await post(harness.app, {
+      cmds: [envelope(cmdDeclaring(DECLARED, "farm"))],
+    });
+
+    expect(res.status).toBe(200);
+    const slot = harness.slots()![0]!;
+    // min(1e12, 42,000,000) = 42,000,000, and 999,999,999,999 >= that — the
+    // "node charged the whole limit" signature, refused on the failure branch.
+    expect(slot.gasUsed).toBe(0);
+    expect(slot.gasUsed).toBeLessThanOrEqual(OPERATOR_CEILING);
+
+    // The pondus arithmetic, explicitly:
+    //   unbounded (what the caller's own figure admitted):
+    //     10 + sqrt(999,999,999,999)/2 + bytes/4096  ≈ 500,010.0  pondus
+    //   bounded by the operator, worst case an honest burn can reach:
+    //     10 + sqrt(42,000,000)/2      + bytes/4096  ≈   3,250.4  pondus
+    //   actual, refused:
+    //     10 + sqrt(0)/2              + bytes/4096  ≈      10.0  pondus
+    const bytes = slot.responseBytes;
+    const unbounded = 10 + Math.sqrt(REPORTED) / 2 + bytes / 4096;
+    const operatorWorstCase = 10 + Math.sqrt(OPERATOR_CEILING) / 2 + bytes / 4096;
+    expect(weigh(slot)).toBeCloseTo(10 + bytes / 4096, 6);
+    expect(weigh(slot)).toBeLessThanOrEqual(operatorWorstCase);
+    // The gap this test exercises: ~500,010 pondus for ONE failed command, times
+    // up to 250 commands in a single request, against an honest read's ~10.8.
+    expect(unbounded).toBeGreaterThan(500_000);
+  });
+
+  it("clamps a SUCCESSFUL command's absurd gasConsumed to the OPERATOR's ceiling", async () => {
+    // `result.status: "success"` must not be a one-field bypass of the bound: a
+    // success cannot be REJECTED the way a failure is (spending a whole budget and
+    // still succeeding is a real measurement), so it is clamped instead. Without
+    // the operator bound the clamp was to the caller's own 1e12 — no clamp at all.
+    const DECLARED = 1_000_000_000_000;
+    const REPORTED = 999_999_999_999;
+    const fetchImpl = vi.fn(async () =>
+      nodeOk({ gas: 1, gasConsumed: REPORTED, result: { status: "success" } }),
+    );
+    const harness = appWith(fetchImpl, { readGasLimit: OPERATOR_CEILING });
+
+    await post(harness.app, { cmds: [envelope(cmdDeclaring(DECLARED, "ok"))] });
+
+    const slot = harness.slots()![0]!;
+    expect(slot.gasUsed).toBe(OPERATOR_CEILING);
+    // 10 + sqrt(42,000,000)/2 + bytes/4096 ≈ 3,250.4 pondus, where the caller's
+    // own ceiling would have booked 10 + sqrt(999,999,999,999)/2 ≈ 500,010.
+    expect(weigh(slot)).toBeCloseTo(
+      10 + Math.sqrt(OPERATOR_CEILING) / 2 + slot.responseBytes / 4096,
+      6,
+    );
+  });
+
+  it("leaves an honest small burn under a modest declared ceiling untouched", async () => {
+    // REGRESSION LOCK on the deliberate direction of this rule: the bound may only
+    // remove over-count. 500 gas burned under a 40,001 ceiling is honest work by
+    // the operator's own hardware and must still be paid for in full — clamping or
+    // zeroing it would confiscate exactly the work `gasConsumed` exists to credit.
+    const fetchImpl = vi.fn(async () =>
+      nodeOk({ gas: 40_001, gasConsumed: 500, result: { status: "failure" } }),
+    );
+    const harness = appWith(fetchImpl, { readGasLimit: OPERATOR_CEILING });
+
+    await post(harness.app, { cmds: [envelope(cmdDeclaring(40_001, "honest"))] });
+
+    const slot = harness.slots()![0]!;
+    expect(slot.gasUsed).toBe(500);
+    // 10 + sqrt(500)/2 + bytes/4096 ≈ 21.2 pondus — the scale of honest traffic,
+    // unchanged by this bound, so pondus_version does not move.
+    expect(weigh(slot)).toBeCloseTo(10 + Math.sqrt(500) / 2 + slot.responseBytes / 4096, 6);
+  });
+
+  it("judges each command in ONE request against its OWN min(declared, operator), positionally", async () => {
+    // One request carries up to MAX_SIMULATE_CMDS ceilings, all caller-chosen and
+    // all different. The two below are judged by DIFFERENT halves of the min():
+    //   [0] tight  — its own 1,000,000 declaration is BELOW the operator's figure,
+    //                so its own figure binds and a 5,000,000 burn is the
+    //                "charged more than the limit" shape → refused.
+    //   [1] greedy — its 1e12 declaration is ABOVE the operator's figure, so the
+    //                operator's binds and the success is clamped to 42,000,000.
+    // A CONSTANT ceiling (the operator's figure for everyone) books [0] at
+    // 5,000,000; a SWAPPED index books [0] at 5,000,000 and [1] at 1,000,000; a
+    // SINGLE SHARED ceiling cannot be both <= 5,000,000 (for [0]) and 42,000,000
+    // (for [1]); the caller's own uncapped figure books [1] at 999,999,999,999.
+    const tight = cmdDeclaring(1_000_000, "tight");
+    const greedy = cmdDeclaring(1_000_000_000_000, "greedy");
+    const bodies: Record<string, unknown> = {
+      [tight]: { gas: 1, gasConsumed: 5_000_000, result: { status: "failure" } },
+      [greedy]: { gas: 1, gasConsumed: 999_999_999_999, result: { status: "success" } },
+    };
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(init!.body as string) as { cmd: string };
+      return nodeOk(bodies[sent.cmd]!);
+    });
+    const harness = appWith(fetchImpl, { readGasLimit: OPERATOR_CEILING });
+
+    const res = await post(harness.app, {
+      cmds: [envelope(tight), envelope(greedy)],
+    });
+
+    expect(res.status).toBe(200);
+    expect(harness.slots()!.map((s) => s.gasUsed)).toEqual([0, OPERATOR_CEILING]);
+  });
+
+  it("still meters a cmd with no parseable gasLimit as an UNKNOWN ceiling, not as the operator's", async () => {
+    // `gasLimitsForCmds` yields 0 for a cmd carrying no `meta.gasLimit`, and 0 is
+    // UNKNOWN — min(0, operator) must stay 0. Substituting the operator's figure
+    // for the unknown would start BELIEVING a failed result on a command that
+    // never declared anything, which is the trust direction this whole rule denies.
+    const fetchImpl = vi.fn(async () =>
+      nodeOk({ gas: 1, gasConsumed: 5, result: { status: "failure" } }),
+    );
+    const harness = appWith(fetchImpl, { readGasLimit: OPERATOR_CEILING });
+
+    await post(harness.app, { cmds: [envelope("no-json-here")] });
+
+    expect(harness.slots()!.map((s) => s.gasUsed)).toEqual([0]);
   });
 });

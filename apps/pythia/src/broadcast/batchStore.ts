@@ -67,6 +67,28 @@ export const MAX_BATCH_ITEMS = 25_000;
 export const CHAIN_ABSORPTION_LEGS_PER_SEC = 0.49;
 
 /**
+ * The most items one `tick()` may READ and place, whatever the backlog or the fleet's
+ * summed headroom (`docs/work/batch-scale-limits/design.md`, "Bounding per-tick work,
+ * independent of backlog size").
+ *
+ * Derivation, not a guess: placement's job is to keep the mempool stocked FASTER than the
+ * chain drains it, not to empty the queue instantly. Chain 0 consumes ~0.73 legs/sec —
+ * ~11 legs per 15s tick — so 500 per tick (~33 legs/sec) is a ~45x margin over the drain
+ * rate while bounding the QUEUED READ and the dial loop to ~20s of sequential dialling and
+ * ~2 MB of parsed rows, whatever the backlog. Unbounded, an 8-node fleet reads up to
+ * 8 x NODE_MEMPOOL_CAPACITY = 80,000 rows of ~4.2 KB signed command each: ~105 MB held
+ * and ~17 minutes of dialling in a single tick at 25,000 legs.
+ *
+ * The pacing costs nothing: stocking a full 25,000-leg batch takes 50 ticks (~12 min)
+ * against that batch's own ~14 h drain.
+ *
+ * Scope, stated honestly: this bounds steps 3 and 4 only. Step 5's reconcile still reads
+ * every placed row with no limit and can issue an UPDATE per row — a 4-column projection
+ * that never parses `cmd`, so a few MB rather than the ~105 MB above, but not bounded.
+ */
+export const MAX_PLACEMENTS_PER_TICK = 500;
+
+/**
  * How much longer than a backlog's own expected drain a placed leg must be silent before
  * `BatchFiller` presumes it lost and requeues it.
  *

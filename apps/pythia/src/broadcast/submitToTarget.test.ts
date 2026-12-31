@@ -1,5 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
-import { looksAlreadyOnChain, submitShardToTarget } from "./submitToTarget.js";
+import {
+  looksObservedAlreadyOnChain,
+  looksPossiblyAlreadyOnChain,
+  submitShardToTarget,
+} from "./submitToTarget.js";
 import type { FetchImpl } from "../dial/index.js";
 
 const TARGET = { id: "target-1", url: "https://t1.example" };
@@ -97,19 +101,19 @@ describe("a node reporting the transaction is already on chain", () => {
     const result = await submitShardToTarget(target, [{ cmd: "x" }], 0, fetchImpl);
 
     expect(result.alreadyOnChain).toBeUndefined();
+    expect(result.possiblyAlreadyOnChain).toBeUndefined();
     expect(result.failure).toContain("Hash Mismatch");
   });
 });
 
 /**
- * Risk R1 of `docs/work/chainweb-330-adoption/design.md`.
+ * Risk R1 of `docs/work/chainweb-330-adoption/design.md`, split by EVIDENCE
+ * STRENGTH after review.
  *
- * v3.5.2's fix for the 2026-12-28 incident hangs off ONE exact substring,
- * "already exists on chain". Chainweb v3.3.0-stoa1 reworded error texts. If the
- * wording moved, that fix is INERT — we resume re-offering mined transactions
- * forever and nothing in our logs says so. These cases lock the documented
- * pattern SET (design D6: never match on a single error string again) and the
- * status-derived retry classification that backs it up.
+ * `alreadyOnChain` is not advisory: `BatchFiller` answers it with `markMined`,
+ * which DELETEs the row and the signed command. So the two verdicts are tested
+ * separately — the OBSERVED wording may destroy a row, a GUESSED one may only
+ * stop the offering (design D6: a string match is paired with the HTTP status).
  */
 describe("already-on-chain detection across reworded node texts", () => {
   const target = { id: "node-a", url: "https://a" };
@@ -118,19 +122,56 @@ describe("already-on-chain detection across reworded node texts", () => {
     return (async () => new Response(text, { status })) as unknown as FetchImpl;
   }
 
-  // One case per entry in ALREADY_ON_CHAIN_PATTERNS. A reworded node must not
-  // silently fall through to "generic delivery failure", which is what the node
-  // operator measured as an hourly re-offer loop.
-  it.each([
-    ["the legacy 3.2.1 wording", "Validation failed: Transaction already exists on chain"],
-    ["a shortened reword", "Validation failed: transaction is already on chain"],
-    ["the mempool wording", "Validation failed: transaction is already in a block"],
-    ["a duplicate-framed reword", "Validation failed: duplicate transaction"],
-    ["a mined-framed reword", "Validation failed: transaction has already been mined"],
-  ])("detects %s", async (_label, body) => {
-    const result = await submitShardToTarget(target, [{ cmd: "x" }], 0, nodeSays(body));
+  it("sets alreadyOnChain — and NOT possibly — for the one OBSERVED wording on a 4xx", async () => {
+    // v3.5.2's fix, locked. This is the only verdict strong enough for the filler
+    // to delete the row, and it is reserved for the wording a real node actually
+    // produced in the 2026-12-28 incident.
+    const result = await submitShardToTarget(
+      target,
+      [{ cmd: "x" }],
+      0,
+      nodeSays('{"error":"Validation failed: Transaction already exists on chain"}'),
+    );
 
     expect(result.alreadyOnChain).toBe(true);
+    expect(result.possiblyAlreadyOnChain).toBeUndefined();
+    expect(result.retryable).toBe(false);
+  });
+
+  // One case per entry in POSSIBLY_ALREADY_ON_CHAIN_PATTERNS. These wordings have
+  // never been seen from a node; a wrong guess on the `alreadyOnChain` path costs
+  // the transaction PERMANENTLY and silently, so a guess may only ever produce the
+  // weaker verdict, which leaves the row queued.
+  it.each([
+    ["a shortened reword", "Validation failed: transaction is already on chain"],
+    ["the mempool-member wording", "Validation failed: transaction is already in a block"],
+    ["a mined-framed reword", "Validation failed: transaction has already been mined"],
+  ])("sets only possiblyAlreadyOnChain for %s", async (_label, body) => {
+    const result = await submitShardToTarget(target, [{ cmd: "x" }], 0, nodeSays(body));
+
+    expect(result.possiblyAlreadyOnChain).toBe(true);
+    expect(result.alreadyOnChain).toBeUndefined();
+    expect(result.retryable).toBe(false);
+  });
+
+  it("never marks an undelivered leg mined when the node is describing its OWN MEMPOOL", async () => {
+    // THE LOSS THIS PREVENTS. A requeued leg can be re-offered to the node that
+    // still holds it: when the "prefer a different target" pool is empty the filler
+    // falls back to every eligible target, the prior one included. That node answers
+    // 400 "duplicate transaction (already in mempool)". Chainweb's pending map is in
+    // MEMORY — a mempool duplicate is emphatically not a chain duplicate — so
+    // `alreadyOnChain` here would DELETE the row and the signed command of a leg that
+    // was never delivered, and tell the caller it mined. Unrecoverable.
+    const result = await submitShardToTarget(
+      target,
+      [{ cmd: "x" }],
+      0,
+      nodeSays('{"error":"Validation failed: duplicate transaction (already in mempool)"}'),
+    );
+
+    expect(result.alreadyOnChain).toBeUndefined();
+    expect(result.possiblyAlreadyOnChain).toBeUndefined();
+    // Deterministic refusal: stop offering, keep the row. The hourly prune retries it.
     expect(result.retryable).toBe(false);
   });
 
@@ -159,8 +200,27 @@ describe("already-on-chain detection across reworded node texts", () => {
     );
 
     expect(result.alreadyOnChain).toBeFalsy();
+    expect(result.possiblyAlreadyOnChain).toBeFalsy();
     expect(result.retryable).toBe(false);
     expect(result.status).toBe(400);
+  });
+
+  it("sets NEITHER flag on a 500 whose body carries the OBSERVED wording", async () => {
+    // A 500 is "a real node problem" by their item 6 — the bytes were not reliably
+    // adjudicated, whatever prose came back with it. Reading a mined verdict out of
+    // a body the status already disowns would delete a row on the strength of an
+    // error page. The flag is paired with the status or it is not set.
+    const result = await submitShardToTarget(
+      target,
+      [{ cmd: "x" }],
+      0,
+      nodeSays("Transaction already exists on chain", 500),
+    );
+
+    expect(result.alreadyOnChain).toBeUndefined();
+    expect(result.possiblyAlreadyOnChain).toBeUndefined();
+    expect(result.retryable).toBe(true);
+    expect(result.status).toBe(500);
   });
 
   it("classifies a 500 as retryable and not already-on-chain", async () => {
@@ -179,9 +239,10 @@ describe("already-on-chain detection across reworded node texts", () => {
     expect(result.status).toBe(500);
   });
 
-  it("classifies a transport throw as retryable with no status", async () => {
+  it("classifies a transport throw as retryable with no status and no verdict", async () => {
     // Nothing was adjudicated: the node never saw the bytes, so a later tick is
-    // the right answer. `status` stays absent rather than being invented.
+    // the right answer. `status` stays absent rather than being invented, and
+    // neither already-on-chain verdict may be invented either.
     const fetchImpl = (async () => {
       throw new TypeError("network down");
     }) as unknown as FetchImpl;
@@ -190,6 +251,8 @@ describe("already-on-chain detection across reworded node texts", () => {
 
     expect(result.retryable).toBe(true);
     expect(result.status).toBeUndefined();
+    expect(result.alreadyOnChain).toBeUndefined();
+    expect(result.possiblyAlreadyOnChain).toBeUndefined();
     expect(result.failure).toBe("network down");
   });
 
@@ -206,17 +269,37 @@ describe("already-on-chain detection across reworded node texts", () => {
   });
 });
 
-describe("looksAlreadyOnChain", () => {
-  // The pattern set is greppable in ONE place; these cases are what stop it from
-  // being quietly narrowed back to a single phrase (R1).
+describe("looksObservedAlreadyOnChain", () => {
+  // The one wording a real node has produced. This predicate is the ONLY input to
+  // a verdict that destroys a row, so it stays exactly as narrow as the evidence.
+  it("matches the chainweb 3.2.1 phrase from the 2026-12-28 incident", () => {
+    expect(looksObservedAlreadyOnChain("Validation failed: Transaction already exists on chain")).toBe(
+      true,
+    );
+  });
+
   it.each([
-    "Transaction already exists on chain",
+    ["a shortened reword", "transaction is already on chain"],
+    ["the mempool-member wording", "transaction is already in a block"],
+    ["a mined-framed reword", "transaction has already been mined"],
+    ["a node's own mempool duplicate", "duplicate transaction (already in mempool)"],
+    ["a hash mismatch", "Validation failed: Hash Mismatch"],
+    ["an empty body", ""],
+  ])("does not match %s", (_label, text) => {
+    expect(looksObservedAlreadyOnChain(text)).toBe(false);
+  });
+});
+
+describe("looksPossiblyAlreadyOnChain", () => {
+  // The guessed set is greppable in ONE place; these cases are what stop it from
+  // being quietly narrowed back to a single phrase (R1) — or widened into the
+  // destructive verdict.
+  it.each([
     "transaction is already on chain",
     "transaction is already in a block",
-    "duplicate transaction",
     "transaction has already been mined",
   ])("matches %s", (text) => {
-    expect(looksAlreadyOnChain(text)).toBe(true);
+    expect(looksPossiblyAlreadyOnChain(text)).toBe(true);
   });
 
   it.each([
@@ -225,10 +308,13 @@ describe("looksAlreadyOnChain", () => {
     ["an expired transaction", "Validation failed: TxExpired"],
     ["insufficient gas", "Validation failed: Insufficient funds for gas"],
     ["a mempool rejection", "Transaction rejected: mempool is full"],
+    ["a node's own mempool duplicate", "duplicate transaction (already in mempool)"],
+    ["a bare duplicate", "Validation failed: duplicate transaction"],
   ])("does not match %s", (_label, text) => {
-    // A false positive marks an UNDELIVERED leg as mined and drops it silently,
-    // which is worse than a retry. The set must stay narrow enough to refuse
-    // every ordinary rejection.
-    expect(looksAlreadyOnChain(text)).toBe(false);
+    // Even the weaker verdict must refuse every ordinary rejection: it exhausts the
+    // item's strikes, so a false positive stops the offering for an hour. And
+    // "duplicate" is what a node says about its OWN MEMPOOL, not about the chain —
+    // it is not a reworded "already on chain" and is not guessed at here.
+    expect(looksPossiblyAlreadyOnChain(text)).toBe(false);
   });
 });

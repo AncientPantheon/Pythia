@@ -1,6 +1,7 @@
 import { PollOutputsTooLargeError } from "../reads/poll.js";
 import { PLACEMENT_RETENTION_MS } from "./db.js";
 import type { PlacementStore } from "./placements.js";
+import { MAX_PLACEMENTS_PER_TICK } from "./batchStore.js";
 
 /**
  * `"expired"` is a FOURTH value and a RESOLVED one (design D1): the node reported
@@ -145,8 +146,95 @@ const DEFAULT_PILING_UP_AFTER_MS = 5 * 60_000;
  * ones do not. That refusal is where {@link MempoolObserver.pollChunk}'s halving
  * takes over (design R2): the ceiling the operator asked for is the STARTING size,
  * and the node's own cap decides how much smaller this particular 100 has to get.
+ *
+ * ADDENDUM (2026-12-31). 100 bounds ONE request and nothing else. The tick still
+ * sent every unresolved key, 100 at a time, so the AGGREGATE a node received per
+ * tick was unchanged: 250 POSTs at a 25,000-key backlog, 1,000 a minute, at one
+ * node. The number of KEYS a tick may ask about is therefore bounded separately by
+ * {@link MAX_KEYS_PER_TICK}, and this 100 is now the chunk size WITHIN that cap —
+ * `ceil(500/100) = 5` requests per tick, at any backlog. The operator's figure and
+ * the incident it came from are unchanged and still stand on their own.
  */
 export const MAX_KEYS_PER_POLL = 100;
+
+/**
+ * Most request keys ONE tick may poll about, whatever the backlog — the bound that
+ * makes the observer's request count a CONSTANT instead of a function of K.
+ *
+ * What it replaces: every unresolved key, every 15 s. At the 25,000-leg backlog
+ * `MAX_BATCH_ITEMS` admits, that was **250 POSTs per tick — 1,000 a minute — aimed
+ * at one node**, and a node answering 413 to everything was handed roughly 500 of
+ * them per tick, forever, because the old split budget was also computed from K.
+ * Chunking at {@link MAX_KEYS_PER_POLL} had fixed the request BODY (the 117 KB that
+ * spiked a node's memory on 2026-12-28); it did nothing about the aggregate.
+ *
+ * Derivation, not a figure of taste: this equals `MAX_PLACEMENTS_PER_TICK` (500, in
+ * `batchFiller.ts`). The observer must learn about placements at least as fast as
+ * `BatchFiller` creates them, or the observed set falls permanently behind the
+ * placed set — and since the filler computes per-target headroom FROM this cache, a
+ * cap below the fill rate would feed it a view that is not merely late but
+ * monotonically later every tick. At {@link MAX_KEYS_PER_POLL} keys a request that
+ * is `500 / 100 = 5` requests per tick, the same shape as the filler's own
+ * `MAX_MEMBER_QUERIES_PER_TICK = MAX_PLACEMENTS_PER_TICK / MAX_KEYS_PER_MEMBER_QUERY`.
+ *
+ * It is NOT imported from `batchFiller.ts`, which is where it is declared and where
+ * it belongs, and that is a defect rather than a preference: `batchFiller.ts` already
+ * imports {@link MAX_KEYS_PER_POLL} from this module and dereferences it at module
+ * scope, so importing back creates an ESM cycle whose evaluation order throws
+ * `ReferenceError: Cannot access 'MAX_KEYS_PER_POLL' before initialization` from
+ * whichever of the two modules is reached first. The drift this invites is caught by
+ * the test that asserts `MAX_KEYS_PER_TICK === MAX_PLACEMENTS_PER_TICK` — a test file
+ * is a leaf and can import both safely. The real fix is to move the constant to the
+ * leaf `batchStore.ts` (which already owns the physical constants it derives from)
+ * and import it from there; that is a one-line change in a file this task may not
+ * touch, and it is reported as a blocker.
+ *
+ * ## Worst-case staleness, and why it is accepted
+ *
+ * Keys are rotated, not truncated (see {@link MempoolObserver.pollWindow}), so at a
+ * 25,000-key backlog a given key is re-asked about every `25,000 / 500 = 50 ticks =
+ * 12.5 minutes` rather than every 15 s. What that delays is precisely one thing: the
+ * moment we learn a key has MINED or EXPIRED. It does not delay anything else —
+ * `piling-up` is computed from `placedAt` for every unresolved key on every tick,
+ * independently of the poll, so the ~5-minute threshold still fires on time for every
+ * key in the backlog and no stuck key is hidden from an operator for 12.5 minutes.
+ *
+ * Judged against the figures: the chain absorbs ~0.49 legs/sec
+ * (`CHAIN_ABSORPTION_LEGS_PER_SEC`), so a 25,000-leg backlog takes ~14.2 h to drain.
+ * A 12.5-minute resolution lag is ~1.5 % of that, and during it the reported status
+ * ("not mined yet") is what the key's own drain position says is TRUE for hours
+ * either side. The filler is capped at the same 500/tick and needs the same 50 ticks
+ * to place that backlog, so the observer is never slower than the thing it observes.
+ * The error direction is the safe one: a mined key keeps counting as occupying its
+ * node for up to 12.5 minutes, so headroom is UNDER-estimated and the fleet is
+ * offered less, never more. The one visible cost is a false `piling-up` on a key that
+ * has in fact mined — a stale row on an advisory view, against 245 fewer POSTs per
+ * tick at the node the incident taught us not to flood.
+ */
+export const MAX_KEYS_PER_TICK = MAX_PLACEMENTS_PER_TICK;
+
+/**
+ * How long a key the node refused as too large ON ITS OWN is held back from the poll.
+ *
+ * A chunk of one cannot be halved, and `/poll` returns stored OUTPUTS: a single key
+ * over the node's 16 MiB cap is a tx whose own output exceeds it, so NO batch size
+ * can serve it. Re-asking it every tick is {@link PollOutputsTooLargeError}'s
+ * documented contract ("a caller MUST shrink the batch and must never retry at the
+ * same size") violated once per 15 s for the five days of
+ * {@link PLACEMENT_RETENTION_MS} — 28,800 requests that cannot succeed, per key.
+ *
+ * An hour, rather than parking it for good, because the refusal is a property of the
+ * ANSWERING NODE's configuration (`maxOutputBytes` is a node setting and our poll is
+ * pool-routed, so a sibling with a larger cap may answer the next one): permanent
+ * parking would turn a config an operator can fix into a blind spot that outlives the
+ * fix. An hour brings the cost down to at most 120 requests across the key's whole
+ * retention window while still picking a raised cap up within the hour, with no
+ * restart. Held back, never hidden: the key stays cached, keeps ageing into
+ * `piling-up`, and keeps appearing in `snapshot()`, `lookup()` and `load()` — the
+ * operator sees a stuck key exactly as before, which is the whole point of not
+ * quietly dropping it.
+ */
+export const REFUSED_KEY_BACKOFF_MS = 60 * 60_000;
 
 /**
  * Smallest per-tick budget of extra (split) requests, used when the tick has too
@@ -159,6 +247,11 @@ export const MAX_KEYS_PER_POLL = 100;
  * it exists for. The cost is one request above the doubled bound in a tick that
  * holds at most 100 keys — not the request shape the 2026-12-28 incident was
  * about, which was thousands of keys in one body.
+ *
+ * Both terms of that budget now derive from the CAPPED key count
+ * ({@link MAX_KEYS_PER_TICK}) rather than from the backlog, so the extra requests a
+ * 413 storm can buy no longer scale with K either: `2 x ceil(500/100) = 10` at any
+ * backlog size, against the ~500 a node refusing everything used to receive.
  */
 const MIN_SPLIT_REQUESTS_PER_TICK = 2;
 
@@ -182,6 +275,17 @@ export class MempoolObserver {
     { status: MempoolStatus; targetId: string; url: string; pool: string; placedAt: string; blockHeight?: number }
   >();
   private timer: ReturnType<typeof setInterval> | undefined;
+  /** True while a `tick()` is in flight. See the reentrancy guard in {@link tick}. */
+  private ticking = false;
+  /** Where the next tick resumes its {@link MAX_KEYS_PER_TICK} window — the first key
+   * the previous tick did NOT ask about. A KEY, not an index: resolving the keys a
+   * tick just polled shifts every later key down the list, and an index would then
+   * step straight over the keys it was about to ask about. See {@link pollWindow}. */
+  private pollCursor: string | undefined;
+  /** Earliest ms-epoch at which a key refused as too large ON ITS OWN may be polled
+   * again ({@link REFUSED_KEY_BACKOFF_MS}). Bounded by the cache, which {@link evict}
+   * prunes on the same window — these entries are dropped with it. */
+  private readonly refusedAlone = new Map<string, number>();
 
   constructor(opts: MempoolObserverOptions) {
     this.placements = opts.placements;
@@ -191,12 +295,49 @@ export class MempoolObserver {
     this.intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS;
   }
 
-  /** One resolution pass: poll every known key not already RESOLVED (mined or
+  /**
+   * One resolution pass: poll every known key not already RESOLVED (mined or
    * expired — see {@link isResolved}), and update the cache from the result.
    * Best-effort — a transient poll error just retries next tick (the unresolved
-   * keys stay as they were). */
+   * keys stay as they were).
+   *
+   * **Reentrant calls return immediately**, the same guard `BatchFiller.tick()`
+   * has carried since v3.3.18 (its comment records the measurement that bought
+   * it: "two overlapping ticks offered 20 items 40 times"). The observer needs it
+   * for the same reason and a worse failure mode: `start()` fires this every 15 s
+   * and `setInterval` does not wait for the previous callback, while one pass
+   * polls its chunks SEQUENTIALLY and `dial` allows 10 s per attempt. A node that
+   * accepts connections but answers slowly — the shape of a node under memory
+   * pressure, i.e. exactly the state we put one into on 2026-12-28 — therefore
+   * leaves a tick running for minutes while a NEW tick starts every 15 s, each
+   * with its own sequential chain of requests aimed at the node that is already
+   * failing. Nothing bounds that pile-up: the slower the node answers, the more
+   * concurrent chains it is handed, which is the opposite of what a struggling
+   * node needs and is how a bad minute becomes a dead node.
+   *
+   * Skipping is the right failure mode: no state changes, and the in-flight tick
+   * is already polling the keys the skipped one would have asked about again. The
+   * release is in a `finally` so a throw cannot leave the flag set — that would
+   * wedge the observer permanently, serving one stale snapshot and never polling
+   * again, with nothing after the first error to say so.
+   */
   async tick(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      await this.resolve();
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  /** The body of one {@link tick}, which owns the reentrancy guard around it. */
+  private async resolve(): Promise<void> {
     const entries = this.placements.all();
+    // ONE clock read for the whole pass, so the backoff window and the piling-up cut
+    // are judged against the same instant even when the polls between them take
+    // minutes — two reads would let a key be judged fresh and stale in one tick.
+    const now = this.clock();
     const keys = Object.keys(entries).filter((rk) => !isResolved(this.cache.get(rk)?.status));
     if (keys.length === 0) {
       // Still evict: a fleet that has gone quiet is exactly when the cache
@@ -213,9 +354,9 @@ export class MempoolObserver {
     //
     // The split budget is shared by the WHOLE tick, and is what keeps `pollChunk`'s
     // halving from curing a 413 loop by flooding the node instead: one extra
-    // request per chunk, so a tick costs at most `2 × ceil(K/100)` requests (plus
+    // request per chunk, so a tick costs at most `2 × ceil(P/100)` requests (plus
     // the {@link MIN_SPLIT_REQUESTS_PER_TICK} floor) no matter how many chunks are
-    // refused. Exhausting it leaves the remaining halves unresolved, which is
+    // refused — P being the keys this tick POLLS, which the paragraph below caps. Exhausting it leaves the remaining halves unresolved, which is
     // precisely today's outcome for a failed chunk.
     //
     // It is spent FIRST-COME, so one badly over-cap chunk can drill itself down to
@@ -224,15 +365,22 @@ export class MempoolObserver {
     // back under the cap resolves and leaves the key list for good — the backlog
     // shrinks from the front across ticks instead of every chunk inching down at
     // once, and the per-tick request ceiling holds either way.
+    //
+    // Both the chunk loop and that budget run over the ROTATED WINDOW, never over
+    // the whole key list: with the window capped at MAX_KEYS_PER_TICK the whole
+    // tick costs `2 x ceil(min(K, 500) / 100) = 10` requests at the very worst, at
+    // any backlog size. The status refresh below still walks EVERY unresolved key,
+    // because that costs nothing a node can feel and is what keeps a key the
+    // rotation has not reached visible, and ageing, in the operator views.
+    const asked = this.pollWindow(keys, now);
     const outcomes = new Map<string, PollOutcome>();
     const splitBudget = {
-      left: Math.max(MIN_SPLIT_REQUESTS_PER_TICK, Math.ceil(keys.length / MAX_KEYS_PER_POLL)),
+      left: Math.max(MIN_SPLIT_REQUESTS_PER_TICK, Math.ceil(asked.length / MAX_KEYS_PER_POLL)),
     };
-    for (let i = 0; i < keys.length; i += MAX_KEYS_PER_POLL) {
-      await this.pollChunk(keys.slice(i, i + MAX_KEYS_PER_POLL), outcomes, splitBudget);
+    for (let i = 0; i < asked.length; i += MAX_KEYS_PER_POLL) {
+      await this.pollChunk(asked.slice(i, i + MAX_KEYS_PER_POLL), outcomes, splitBudget, now);
     }
 
-    const now = this.clock();
     for (const rk of keys) {
       const entry = entries[rk];
       const placement = entry.placements[0];
@@ -262,6 +410,45 @@ export class MempoolObserver {
   }
 
   /**
+   * The keys THIS tick asks a node about: at most {@link MAX_KEYS_PER_TICK}, resuming
+   * where the previous tick stopped and wrapping round the end of the list.
+   *
+   * Rotation is what makes the cap safe. A cap without it is worse than no cap at
+   * all: the first 500 keys would be polled every 15 s for five days and key 501
+   * would never be asked about once, so a tx that mined — or died — would be reported
+   * as pending for the entire life of the backlog. With it, every key is asked about
+   * exactly once per sweep of the list, `ceil(K / 500)` ticks apart (50 ticks, 12.5
+   * minutes, at the 25,000-key backlog — the trade is argued in
+   * {@link MAX_KEYS_PER_TICK}).
+   *
+   * The cursor is the KEY the next tick should start at, not its index, because the
+   * list shrinks under it: the keys a tick polls are the keys most likely to resolve,
+   * and every resolution shifts the rest of the list down one place, so an index
+   * cursor would skip exactly the keys it had just decided to ask about next. When
+   * the cursor key itself disappears (retention evicted it), the sweep restarts at
+   * the head — one window polled twice, which is bounded, rather than a tail that is
+   * never reached.
+   *
+   * Keys inside their {@link REFUSED_KEY_BACKOFF_MS} window are not candidates: a key
+   * the node refused ALONE cannot be served at any size, so spending one of the five
+   * requests on it would starve a key that can be.
+   */
+  private pollWindow(unresolved: string[], now: number): string[] {
+    const pollable =
+      this.refusedAlone.size === 0
+        ? unresolved
+        : unresolved.filter((rk) => (this.refusedAlone.get(rk) ?? 0) <= now);
+    if (pollable.length === 0) return [];
+    const resumeAt = this.pollCursor === undefined ? -1 : pollable.indexOf(this.pollCursor);
+    const from = resumeAt >= 0 ? resumeAt : 0;
+    const take = Math.min(pollable.length, MAX_KEYS_PER_TICK);
+    const rotated: string[] = [];
+    for (let i = 0; i < take; i += 1) rotated.push(pollable[(from + i) % pollable.length]!);
+    this.pollCursor = pollable[(from + take) % pollable.length];
+    return rotated;
+  }
+
+  /**
    * Poll ONE chunk, halving it if the node refused it for SIZE (design R2).
    *
    * HTTP 413 `poll outputs too large` is a DETERMINISTIC refusal: the identical
@@ -274,8 +461,11 @@ export class MempoolObserver {
    *
    * Three things bound it, because "retry smaller" is itself a way to flood a node:
    * - a single key is never split further. It cannot be, and re-asking it would be
-   *   the same-size retry with extra steps, so it is dropped for this tick and
-   *   left unresolved — the next tick retries it exactly as any failed chunk.
+   *   the same-size retry with extra steps, so it is dropped for this tick and left
+   *   unresolved — and, since `/poll` returns stored OUTPUTS and one tx's outputs
+   *   alone are over the cap, held back from the next {@link REFUSED_KEY_BACKOFF_MS}
+   *   of ticks as well. Retrying it every 15 s was the same-size retry the error's
+   *   own contract forbids, wearing a chunk of one as a disguise.
    * - every retry spends from the tick-wide `budget`, so the worst case is linear
    *   in the backlog rather than the `2L-1` requests a full halving tree over L
    *   keys would cost (199 for one 100-key chunk).
@@ -291,19 +481,28 @@ export class MempoolObserver {
     chunk: string[],
     outcomes: Map<string, PollOutcome>,
     budget: { left: number },
+    now: number,
   ): Promise<void> {
     try {
       for (const [k, v] of await this.poll(chunk)) outcomes.set(k, v);
     } catch (error) {
-      if (!(error instanceof PollOutputsTooLargeError) || chunk.length <= 1) {
+      if (!(error instanceof PollOutputsTooLargeError)) {
         // leave this chunk unresolved; the next tick retries it
+        return;
+      }
+      if (chunk.length <= 1) {
+        // Nothing left to halve. The refusal is deterministic and about THIS key, so
+        // the next tick asking again changes nothing — back it off instead, visibly
+        // (the cache entry stays, and keeps ageing).
+        const only = chunk[0];
+        if (only !== undefined) this.refusedAlone.set(only, now + REFUSED_KEY_BACKOFF_MS);
         return;
       }
       const mid = Math.ceil(chunk.length / 2);
       for (const half of [chunk.slice(0, mid), chunk.slice(mid)]) {
         if (budget.left <= 0) return;
         budget.left -= 1;
-        await this.pollChunk(half, outcomes, budget);
+        await this.pollChunk(half, outcomes, budget, now);
       }
     }
   }
@@ -319,7 +518,12 @@ export class MempoolObserver {
   private evict(): void {
     const cutoff = this.clock() - PLACEMENT_RETENTION_MS;
     for (const [requestKey, v] of this.cache) {
-      if (new Date(v.placedAt).getTime() < cutoff) this.cache.delete(requestKey);
+      if (new Date(v.placedAt).getTime() < cutoff) {
+        this.cache.delete(requestKey);
+        // Bound {@link refusedAlone} by the cache rather than letting it accumulate a
+        // row per key the fleet has ever refused.
+        this.refusedAlone.delete(requestKey);
+      }
     }
   }
 

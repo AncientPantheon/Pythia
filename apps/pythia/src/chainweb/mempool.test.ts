@@ -1,5 +1,10 @@
 import { describe, it, expect, vi } from "vitest";
-import { mempoolMember, mempoolStatus } from "./mempool.js";
+import {
+  mempoolMember,
+  mempoolMemberOnNode,
+  mempoolStatus,
+  mempoolStatusOnNode,
+} from "./mempool.js";
 import { PythiaValidationError, PythiaPoolExhaustedError } from "../dial/index.js";
 import { PythiaUpstreamError } from "../reads/errors.js";
 import type { SourceConfig } from "../config/index.js";
@@ -251,5 +256,98 @@ describe("mempoolStatus", () => {
       PythiaValidationError,
     );
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------------
+// THE SINGLE-TARGET LANES. `BatchFiller` asks a target about ITS OWN mempool: "are you
+// holding this key", "how full are you". No other host can answer either question, so
+// there is nothing to fail over TO — `index.ts` expressed that by passing the same target
+// as primary AND fallback, which `dial` reads as a two-entry list and walks twice.
+//
+// That doubling is free against a node that answers and against a node that refuses the
+// connection, and ruinous against the case that actually matters: a node that ACCEPTS the
+// connection and never responds, which is the shape of a node under memory pressure — the
+// state we put a partner's node into. Each attempt then costs the dial's full 10s timeout
+// before being classified as a transport failure, so the claimed T status GETs become 2T
+// and the SEQUENTIAL member path becomes 5 chunks x 2 attempts x 10 s = 100 s added to one
+// tick, every bit of it aimed at the node already struggling.
+// ---------------------------------------------------------------------------------
+
+const target = { id: "upload-sender-1", url: "https://target.example" };
+
+/** What a HUNG host produces: the dial bounds every attempt with
+ * `AbortSignal.timeout`, so a host that accepts the connection and never answers rejects
+ * with this after `DEFAULT_DIAL_TIMEOUT_MS` — and `isTransportFailure` classifies it as
+ * "that attempt never completed, try the next entry in the list". Modelled by its shape
+ * rather than by a real 10s hang so the test stays hermetic and instant; the timeout
+ * itself is `dial.test.ts`'s subject. */
+function hungHost(): () => Promise<Response> {
+  return async () => {
+    throw Object.assign(new Error("The operation was aborted due to timeout"), {
+      name: "TimeoutError",
+    });
+  };
+}
+
+describe("single-target mempool lanes", () => {
+  it("dials a HUNG target exactly ONCE for a status read", async () => {
+    const fetchImpl = vi.fn(hungHost());
+
+    await expect(
+      mempoolStatusOnNode(0, { node: target, fetchImpl: fetchImpl as never }),
+    ).resolves.toBeNull();
+
+    // Once. Not twice at 10s each against a node that is already failing to answer.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("dials a HUNG target exactly ONCE per member chunk", async () => {
+    const fetchImpl = vi.fn(hungHost());
+
+    await expect(
+      mempoolMemberOnNode([KEY_A, KEY_B], 0, { node: target, fetchImpl: fetchImpl as never }),
+    ).rejects.toBeInstanceOf(PythiaPoolExhaustedError);
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  // The two-host entry points still do what they say — one target passed as both primary
+  // and fallback IS a two-entry list and is walked twice. Pinned so the cost of the old
+  // wiring cannot quietly come back by someone "simplifying" `index.ts` to reuse them.
+  it("the two-host entry points still attempt BOTH entries, which is why these exist", async () => {
+    const statusFetch = vi.fn(hungHost());
+    await expect(
+      mempoolStatus(0, { primary: target, fallback: target, fetchImpl: statusFetch as never }),
+    ).resolves.toBeNull();
+    expect(statusFetch).toHaveBeenCalledTimes(2);
+
+    const memberFetch = vi.fn(hungHost());
+    await expect(
+      mempoolMember([KEY_A], 0, { primary: target, fallback: target, fetchImpl: memberFetch as never }),
+    ).rejects.toBeInstanceOf(PythiaPoolExhaustedError);
+    expect(memberFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks the single target's own member and status paths for the requested chain", async () => {
+    const urls: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      urls.push(url);
+      return json({ pending: 1, capacity: 10_000, [KEY_A]: "pending" });
+    });
+
+    const reading = await mempoolStatusOnNode(3, { node: target, fetchImpl: fetchImpl as never });
+    const memberships = await mempoolMemberOnNode([KEY_A], 3, {
+      node: target,
+      fetchImpl: fetchImpl as never,
+    });
+
+    // Same parsing contract as the two-host pair — only the host list is different.
+    expect(reading).toEqual({ pending: 1, capacity: 10_000 });
+    expect(memberships.get(KEY_A)).toBe("pending");
+    expect(urls).toEqual([
+      "https://target.example/chainweb/0.0/stoa/chain/3/pact/api/v1/mempool/status",
+      "https://target.example/chainweb/0.0/stoa/chain/3/pact/api/v1/mempool/member",
+    ]);
   });
 });

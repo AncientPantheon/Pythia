@@ -21,13 +21,25 @@ import {
 declare module "hono" {
   interface ContextVariableMap {
     servedSlotId: string;
-    /** The EFFECTIVE gas ceiling this read declared to the node — the body's
-     * uncapped override when present, else the config default. Published for
-     * `pythMeterMiddleware`, which rejects a failed read whose reported
-     * `gasConsumed` equals the ceiling that was declared. Resolved in exactly one
-     * place, here, so the meter can never judge against a figure no command
-     * carried. */
-    declaredGasLimit: number;
+    /** The most gas this read may ever be METERED for: the ceiling actually
+     * declared to the node, capped at the OPERATOR's own figure
+     * (`deps.readGasLimit` / `config.readGasLimit`, default
+     * `DEFAULT_READ_GAS_LIMIT`).
+     *
+     * Not the same thing as `meta.gasLimit`, which is what we ASK the node for and
+     * which the body may still raise without bound. The split exists because the
+     * node that answers `gasConsumed` is handed `meta.gasLimit` inside the very
+     * command we send it: it knows the ceiling exactly and can report a figure just
+     * below it, and the beneficiary of the resulting pondus is the slot that served
+     * the read. A caller-declared 1e18 therefore metered ~474,000,000 pondus for one
+     * failed read against an honest read's ~10.8. The caller may raise what we ask;
+     * only the operator may raise what we are willing to pay for.
+     *
+     * Published for `pythMeterMiddleware`, which rejects a failed read whose
+     * reported `gasConsumed` reaches this figure and clamps any result's burn to it.
+     * Resolved in exactly one place, here, so the meter can never judge against a
+     * figure no command carried. */
+    meteredGasCeiling: number;
   }
 }
 
@@ -87,8 +99,13 @@ export function registerRead(app: Hono, deps: ReadDeps = {}): void {
           );
         }
         code = parsed.code;
+        // The OPERATOR's ceiling: the injected figure, else config, else
+        // DEFAULT_READ_GAS_LIMIT. Resolved unconditionally because it is needed on
+        // both paths now — as the default budget, and as the cap on what any
+        // request may be metered for.
+        const operatorCeiling = deps.readGasLimit ?? loadConfigFromDisk().readGasLimit;
         // Effective budget: an explicit body override (validated) wins, else the
-        // injected/config default. The node accepts any ceiling for empty-sender
+        // operator default. The node accepts any ceiling for empty-sender
         // reads, so the default is generous rather than the old 150k budget.
         if (parsed.gasLimit !== undefined) {
           if (
@@ -102,15 +119,24 @@ export function registerRead(app: Hono, deps: ReadDeps = {}): void {
           }
           gasLimit = parsed.gasLimit;
         } else {
-          gasLimit = deps.readGasLimit ?? loadConfigFromDisk().readGasLimit;
+          gasLimit = operatorCeiling;
         }
-        // Publish the EFFECTIVE ceiling for the metering middleware. It rejects a
-        // failed read whose reported burn equals the ceiling that was declared —
-        // the signature that over-minted ~33,000 Stoicism — so it needs the figure
-        // this command actually carries, not a re-derivation. Resolved once, here,
-        // because a second copy of the override-vs-config rule would drift and the
-        // meter would then judge against a ceiling no command ever used.
-        c.set("declaredGasLimit", gasLimit);
+        // Publish the METERING ceiling for the middleware. It rejects a failed read
+        // whose reported burn reaches the declared ceiling — the signature that
+        // over-minted ~33,000 Stoicism — and clamps any burn to it, so it needs the
+        // figure this command actually carries, not a re-derivation. Resolved once,
+        // here, because a second copy of the override-vs-config rule would drift and
+        // the meter would then judge against a ceiling no command ever used.
+        //
+        // CAPPED at the operator's figure, and only here: `gasLimit` below is sent
+        // to the node UNCHANGED, because the override is a functional budget for an
+        // expensive read and capping it would silently change what the node
+        // executes. What is bounded is only what we are willing to PAY for — an
+        // uncapped caller-declared ceiling let the node that supplies `gasConsumed`
+        // (which receives `meta.gasLimit` in the command) sit just below it and book
+        // ~474,000,000 pondus for a single failed read. A LOWER override is
+        // published as-is: it is genuinely the ceiling that command carried.
+        c.set("meteredGasCeiling", Math.min(gasLimit, operatorCeiling));
       } catch (err) {
         return respondRelayError(c, err);
       }

@@ -15,15 +15,35 @@ export interface TargetSubmitResult {
   keys: string[] | null;
   failure?: string;
   /**
-   * The node refused because the transaction is ALREADY ON CHAIN.
+   * The node refused because the transaction is ALREADY ON CHAIN, on evidence
+   * strong enough to ACT ON: the one OBSERVED wording, on a 4xx.
    *
    * Distinguished from every other failure because it is not one: the leg has
    * arrived, which is the entire goal. Reported as a plain `failure` it looked
    * like a delivery error, so `BatchFiller` struck the target, requeued the leg
    * and re-offered it — 3 attempts 15 s apart, every hour, forever. A StoaChain
    * node operator measured exactly that signature on 2026-12-28.
+   *
+   * THIS FLAG DESTROYS DATA. `BatchFiller` answers it with `markMined`, which
+   * runs `DELETE FROM batch_items …` and increments `mined_count`: the row and
+   * the signed command are gone and the caller is told the leg mined. It is
+   * therefore set ONLY from {@link looksObservedAlreadyOnChain} and ONLY on a
+   * 4xx — never on a 5xx, never on a transport failure, never on a guess (see
+   * {@link possiblyAlreadyOnChain}).
    */
   alreadyOnChain?: boolean;
+  /**
+   * The node MIGHT mean "already on chain": one of the GUESSED wordings, on a
+   * 4xx. Never observed from a real node.
+   *
+   * Deliberately a second flag rather than a widening of `alreadyOnChain`,
+   * because the two verdicts license different actions. This one is NOT
+   * sufficient to destroy a row: the caller treats it as what it provably is —
+   * a deterministic non-retryable rejection — and leaves the item queued, so a
+   * wrong guess costs one offer per hour until the hourly prune instead of the
+   * transaction. Mutually exclusive with `alreadyOnChain`.
+   */
+  possiblyAlreadyOnChain?: boolean;
   /**
    * The HTTP status the node answered with, when there was one. Absent for a
    * transport-level failure (nothing was adjudicated) and for every 2xx path,
@@ -44,8 +64,9 @@ export interface TargetSubmitResult {
    * Chainweb v3.3.0-stoa1 semantics (announcement item 6):
    *   - 4xx  => false. `/send` rejections moved from a bare 500 to 400 with the
    *     reason in the body; a 400 is deterministic, the same bytes will be
-   *     refused again. This holds even when no `ALREADY_ON_CHAIN_PATTERNS`
-   *     entry matched (see `looksAlreadyOnChain`).
+   *     refused again. This holds whether no pattern matched at all or only a
+   *     guessed one did (see {@link looksPossiblyAlreadyOnChain}): both are
+   *     "stop offering these bytes", which is what a 4xx means.
    *   - 5xx  => true. "A 500 now means a real node problem" — transient.
    *   - transport error / dial timeout => true. The node never adjudicated the
    *     bytes, so a later tick is the right answer.
@@ -59,65 +80,98 @@ export interface TargetSubmitResult {
 }
 
 /**
- * The documented SET of node wordings that mean "this transaction is already
- * mined". Matched loosely (case-insensitive, substring) because the phrase
- * arrives inside a larger validation message.
+ * The one wording that has ACTUALLY been seen from a node: chainweb v3.2.1,
+ * reproduced in the 2026-12-28 StoaChain incident ("Validation failed:
+ * Transaction already exists on chain"). This is v3.5.2's original fix and must
+ * never be removed while any 3.2.x node runs.
  *
- * Provenance is stated per entry, and a GUESS is labelled as a guess. Only the
- * first has ever been observed from a real node; the rest are plausible
- * rewordings kept because the cost of a missed match (re-offering a mined
- * transaction forever) is far higher than the cost of a pattern that never
- * fires. They are deliberately narrow — a FALSE positive marks an undelivered
- * leg as mined and drops it silently — so nothing here matches a bare "already
- * exists" or "duplicate".
+ * It is kept apart from the guessed set because it is the only evidence strong
+ * enough to DELETE a row (see {@link TargetSubmitResult.alreadyOnChain}).
+ * Matched loosely (case-insensitive, substring) because the phrase arrives
+ * inside a larger validation message.
  */
-export const ALREADY_ON_CHAIN_PATTERNS: readonly RegExp[] = [
-  // OBSERVED. Chainweb v3.2.1, reproduced in the 2026-12-28 StoaChain incident
-  // ("Validation failed: Transaction already exists on chain"). This entry is
-  // v3.5.2's original fix and must never be removed while any 3.2.x node runs.
-  /already exists on chain/i,
-  // GUESS. The shortened form of the same sentence; not a substring of the
-  // entry above ("exists" sits between the two halves), so it needs its own
-  // pattern. Covers "transaction is already on chain".
+export const OBSERVED_ALREADY_ON_CHAIN_PATTERN = /already exists on chain/i;
+
+/**
+ * Wordings we GUESS could mean "already on chain". Not one of these has ever
+ * been seen from a node; they are plausible rewordings of the observed phrase,
+ * kept because a missed match is cheap and a stopped offer is not a loss.
+ *
+ * Provenance per entry. Nothing here may ever set `alreadyOnChain` — a match
+ * yields only `possiblyAlreadyOnChain`, which stops the offering and keeps the
+ * row.
+ */
+export const POSSIBLY_ALREADY_ON_CHAIN_PATTERNS: readonly RegExp[] = [
+  // GUESS. The shortened form of the observed sentence; not a substring of it
+  // ("exists" sits between the two halves), so it needs its own pattern.
+  // Covers "transaction is already on chain".
   /already on chain/i,
   // DOCUMENTED ELSEWHERE, GUESS HERE. The v3.3.0-stoa1 announcement uses
   // "already in a block" when describing what `mempool/member`'s `unknown`
   // covers (design D4). We have never seen /send emit it; it is included
   // because it is the node owner's own current vocabulary for this state.
   /already in a block/i,
-  // GUESS. A duplicate-framed reword. Requires "transaction" alongside
-  // "duplicate" so that an unrelated "duplicate key"/"duplicate signer"
-  // validation error cannot be mistaken for a mined transaction.
-  /duplicate transaction/i,
   // GUESS. A mining-framed reword, e.g. "transaction has already been mined".
   /already (been )?mined/i,
+  // REMOVED, 2026-12-31 review: /duplicate transaction/i. "Duplicate" is what a
+  // node says about its OWN MEMPOOL — "Validation failed: duplicate transaction
+  // (already in mempool)" — and chainweb's pending map is in MEMORY, so a
+  // mempool duplicate is emphatically not a chain duplicate. The filler can
+  // re-offer a requeued leg to the node that still holds it (when the "prefer a
+  // different target" pool is empty it falls back to every eligible target,
+  // the prior one included), which made this pattern's most likely real-world
+  // match an UNDELIVERED leg. Under the split verdict it could only ever have
+  // produced `possiblyAlreadyOnChain`, whose effect is identical to an
+  // unmatched 4xx — so it bought nothing while standing ready to become a
+  // permanent, silent loss the moment anyone promoted the guessed set.
 ];
 
 /**
- * Does this node error text mean "already on chain"?
+ * Does this node error text carry the one OBSERVED "already on chain" wording?
+ *
+ * The ONLY input to a verdict that deletes a row, which is why it is a single
+ * pattern and not a set. Pair it with the HTTP status at the call site (design
+ * D6): a body is never read as a mined verdict on a status that disowns it.
+ */
+export function looksObservedAlreadyOnChain(text: string): boolean {
+  return OBSERVED_ALREADY_ON_CHAIN_PATTERN.test(text);
+}
+
+/**
+ * Might this node error text mean "already on chain"?
  *
  * KNOWN WEAKNESS, stated plainly: this is string matching against a set of
- * which exactly one entry has ever been observed (see
- * `ALREADY_ON_CHAIN_PATTERNS`). Chainweb v3.3.0-stoa1 reworded error texts and
- * the node owner's advice was "if you match on exact error strings, check them
- * again; match on the HTTP status where you can". The status alone cannot
- * separate "already on chain" from a genuine validation refusal — both are now
- * 400 — so a string match is still required here, and it WILL eventually miss a
- * wording we did not guess.
+ * which NOT ONE entry has ever been observed (see
+ * {@link POSSIBLY_ALREADY_ON_CHAIN_PATTERNS}). Chainweb v3.3.0-stoa1 reworded
+ * error texts and the node owner's advice was "if you match on exact error
+ * strings, check them again; match on the HTTP status where you can". The
+ * status alone cannot separate "already on chain" from a genuine validation
+ * refusal — both are now 400 — so a string match is still required here, and it
+ * WILL eventually miss a wording we did not guess.
  *
- * That is survivable only because of how a miss is handled: a 4xx that matches
- * NO pattern is reported as NOT retryable, so the worst case is "we stop and
- * report an unrecognised rejection", never "we re-offer the transaction every
- * hour until the node is OOM-killed". The cost of a missed match must stay on
- * that side of the line.
+ * THE COST ASYMMETRY, WHICH RUNS THE OPPOSITE WAY TO WHAT THIS FILE USED TO SAY:
+ *
+ *   - a MISSED match costs ONE OFFER PER HOUR. A 4xx that matches nothing is
+ *     reported as non-retryable, which exhausts the item's strikes at once; the
+ *     hourly prune clears that map, so the leg is re-offered once an hour until
+ *     it is resolved or the 7-day prune reclaims it. Bounded, visible, cheap.
+ *   - a FALSE match on the `alreadyOnChain` path costs THE TRANSACTION,
+ *     permanently and silently. `markMined` DELETEs the row and the signed
+ *     command and reports success. There is nothing left to retry and nothing
+ *     in the ledger that says a leg was lost.
+ *
+ * That asymmetry — not symmetry, and not the other direction — is the whole
+ * reason the verdict is split: only the observed wording may destroy a row, and
+ * a guess may only stop the offering. Widening this set is therefore safe;
+ * promoting any of it to `alreadyOnChain` is not.
  *
  * The structural fallback — asking the node what actually happened to the key
  * (`POST mempool/member`, design item 1 / D4) instead of reading its prose —
- * lands in a later wave. Until then this function is the whole of the check,
- * which is why the set lives in one greppable place with its tests.
+ * is what retires the guessing. Until then these functions are the whole of the
+ * check, which is why both sets live in one greppable place with their tests.
  */
-export function looksAlreadyOnChain(text: string): boolean {
-  return ALREADY_ON_CHAIN_PATTERNS.some((pattern) => pattern.test(text));
+export function looksPossiblyAlreadyOnChain(text: string): boolean {
+  return POSSIBLY_ALREADY_ON_CHAIN_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 /**
@@ -150,6 +204,12 @@ export async function submitShardToTarget(
 
     if (response.status < 200 || response.status >= 300) {
       const text = await response.text().catch(() => "");
+      // An already-on-chain verdict is only ever read out of a 4xx body. A 5xx is
+      // "a real node problem" (their item 6) — the bytes were not reliably
+      // adjudicated, whatever prose came back with them — so a matching phrase in
+      // a 500 body is an error page, not a verdict, and must not delete a row.
+      const deterministic = response.status >= 400 && response.status < 500;
+      const observed = deterministic && looksObservedAlreadyOnChain(text);
       return {
         accepted: 0,
         keys: null,
@@ -160,7 +220,13 @@ export async function submitShardToTarget(
         // tick. Derived from the status, NOT from the matched text, so an
         // unrecognised 400 is still non-retryable.
         retryable: response.status >= 500,
-        ...(looksAlreadyOnChain(text) ? { alreadyOnChain: true } : {}),
+        // Exactly one of the two, never both: the observed wording is the strong
+        // verdict, a guess is the weak one, and the caller's actions differ.
+        ...(observed
+          ? { alreadyOnChain: true }
+          : deterministic && looksPossiblyAlreadyOnChain(text)
+            ? { possiblyAlreadyOnChain: true }
+            : {}),
       };
     }
 

@@ -38,15 +38,35 @@ describe("composition root wires the 3.3.0 mempool lanes into BatchFiller", () =
 
   it("imports the real clients rather than a stub", () => {
     expect(index).toContain('from "./chainweb/mempool.js"');
-    expect(index).toMatch(/import\s*\{[^}]*\bmempoolMember\b[^}]*\}/);
-    expect(index).toMatch(/import\s*\{[^}]*\bmempoolStatus\b[^}]*\}/);
+    expect(index).toMatch(/import\s*\{[^}]*\bmempoolMemberOnNode\b[^}]*\}/);
+    expect(index).toMatch(/import\s*\{[^}]*\bmempoolStatusOnNode\b[^}]*\}/);
   });
 
-  it("asks each target about ITS OWN mempool — never another host's", () => {
+  it("asks each target about ITS OWN mempool — never another host's, and never twice", () => {
     // A failover here would answer a DIFFERENT node's question: "is node A holding
     // this key" resolved against node B returns `unknown`, which the filler is
     // required to read as "not evidence of loss". Manufacturing that verdict is the
-    // one thing this lane must never do, so primary and fallback are the same target.
-    expect(construction).toContain("primary: target, fallback: target");
+    // one thing this lane must never do, so each lane names ONE host.
+    //
+    // It is pinned as the single-host ENTRY POINT rather than as the old
+    // `primary: target, fallback: target`, which said the same thing to a reader and
+    // the opposite thing to `dial`: a two-entry list, walked twice, so a target that
+    // ACCEPTS the connection and hangs — a node under memory pressure, the state we
+    // put a partner's node into — was dialled twice at the full 10s dial timeout for
+    // every status read and every member chunk.
+    // Asserted over the two lane EXPRESSIONS, not the whole construction: the prose
+    // above them names the old shape in order to explain why it is gone, and a test
+    // that forbade the words would forbid the explanation with them.
+    const statusLane = construction.slice(
+      construction.indexOf("mempoolStatusFn:"),
+      construction.indexOf("mempoolMemberFn:"),
+    );
+    const memberLane = construction.slice(construction.indexOf("mempoolMemberFn:"));
+    for (const lane of [statusLane, memberLane]) {
+      expect(lane).toContain("node: target");
+      // No second host reaches these lanes under any spelling.
+      expect(lane).not.toContain("fallback");
+      expect(lane).not.toContain("primary");
+    }
   });
 });

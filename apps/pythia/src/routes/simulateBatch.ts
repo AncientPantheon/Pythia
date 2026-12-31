@@ -9,6 +9,7 @@ import {
 } from "./relay.js";
 import { PYTHIA_VALIDATION } from "./errorEnvelope.js";
 import { gasFromLocalResponse, gasLimitsForCmds } from "../pyth/meter.js";
+import { loadConfigFromDisk } from "../config/index.js";
 
 // One attribution entry per SERVED command, stashed for the meter: a 220-command
 // batch books 220 usages across slots, which the single-valued `servedSlotId`
@@ -29,6 +30,13 @@ export interface SimulateBatchDeps extends RelayDeps {
   /** Maximum dials in flight at once. Defaults to
    * {@link DEFAULT_SIMULATE_CONCURRENCY}. */
   maxConcurrency?: number;
+  /** The OPERATOR's gas ceiling — the most any ONE command here may be METERED
+   * for, whatever its caller-signed `meta.gasLimit` declares. Resolved exactly as
+   * `routes/read.ts` resolves it (`deps.readGasLimit`, else
+   * `config.readGasLimit`, else `DEFAULT_READ_GAS_LIMIT`), and injectable for the
+   * same reason: so tests never read disk. It bounds metering ONLY — the cmd
+   * string still reaches the node byte-for-byte. */
+  readGasLimit?: number;
 }
 
 /** One `/local` envelope exactly as the caller built it. */
@@ -231,6 +239,29 @@ export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void 
       // over-mint signature — which here is caller-chosen and therefore per command.
       // Computed ONCE, outside the fan-out: it is pure parsing, not per-dial work.
       const declaredGasLimits = gasLimitsForCmds(envelopes);
+      // The OPERATOR's ceiling, resolved ONCE PER REQUEST — never per command.
+      // `loadConfigFromDisk()` is an uncached readFileSync + validate, so resolving
+      // it inside the fan-out would turn a MAX_SIMULATE_CMDS batch into 250
+      // synchronous disk reads on the request path. Resolved AFTER validation, so a
+      // 400/413 request never pays for it at all.
+      const operatorCeiling = deps.readGasLimit ?? loadConfigFromDisk().readGasLimit;
+      // What each command may be METERED for: its own declaration, CAPPED at the
+      // operator's figure — `min(callerDeclared, operatorCeiling)`, the same rule
+      // `routes/read.ts` publishes as `meteredGasCeiling`. The declaration alone is
+      // no bound at all here: `meta.gasLimit` lives inside the caller's own signed
+      // cmd, the node that answers `gasConsumed` is handed that very figure, and
+      // this lane is gated — so ALL of its traffic is KEYED, the minting path, up to
+      // MAX_SIMULATE_CMDS of it per request. A caller-declared 1e12 with a node
+      // answering just below it booked ~500,010 pondus for ONE failed command
+      // against an honest command's ~10.8.
+      //
+      // 0 (a cmd with no parseable `meta.gasLimit`) survives the min as 0, which the
+      // guard reads as an UNKNOWN ceiling and meters as 0 on a failure — unchanged.
+      // Parallel to `envelopes`, like `declaredGasLimits`, so it still pairs
+      // POSITIONALLY: each command is judged against the ceiling it itself carried.
+      const meterCeilings = declaredGasLimits.map((declared) =>
+        Math.min(declared, operatorCeiling),
+      );
       // Availability probe. Its pair is not wasted: the first command spends it,
       // so the fleet still sees exactly ONE pick per command.
       const probe = resolveReadPair(deps);
@@ -328,7 +359,9 @@ export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void 
               // 500 under a 500 ceiling is the "charged the whole limit" signature.
               // A cmd with no parseable gasLimit yields 0 = ceiling UNKNOWN, and an
               // unknown ceiling meters a failure at 0 rather than trusting the node.
-              gasUsed: gasFromLocalResponse(text, declaredGasLimits[index] ?? 0),
+              // CAPPED at the operator's figure (see `meterCeilings`): the caller
+              // owns the declaration, so the declaration alone bounds nothing.
+              gasUsed: gasFromLocalResponse(text, meterCeilings[index] ?? 0),
               responseBytes: Buffer.byteLength(text, "utf8"),
               // `SlotUsageRow.ok` is the COUNT OF SUCCESSFUL READS reported to
               // the hub. Booking a node 500 as ok flattens the one signal that

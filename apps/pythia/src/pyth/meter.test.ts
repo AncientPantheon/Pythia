@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +12,8 @@ import {
   type SimulatedSlot,
 } from "./meter.js";
 import { pondus, CLASS_BASE, round3 } from "./pondus.js";
-import { DEFAULT_READ_GAS_LIMIT } from "../config/index.js";
+import { DEFAULT_READ_GAS_LIMIT, type SourceConfig } from "../config/index.js";
+import { registerRead } from "../routes/read.js";
 
 const tmpDirs: string[] = [];
 function ledger(): PythLedger {
@@ -193,6 +194,31 @@ describe("gasFromLocalResponse", () => {
     // legitimately used its whole budget and SUCCEEDED is a real measurement, and
     // success metering is not being changed.
     const body = JSON.stringify({ gas: 1, gasConsumed: 100, result: { status: "success", data: 1 } });
+    expect(gasFromLocalResponse(body, 100)).toBe(100);
+  });
+
+  it("CLAMPS a SUCCESSFUL result's gasConsumed to the ceiling it is judged against", () => {
+    // The success branch used to take the node's figure verbatim, so
+    // `result.status: "success"` was a ONE-FIELD BYPASS of the whole ceiling rule:
+    // the node that supplies `gasConsumed` is handed `meta.gasLimit` in the command
+    // we send it, so it can report any number it likes. Burning more than the ceiling
+    // is impossible, so a figure above it is not a measurement — it is clamped rather
+    // than rejected, because a success genuinely did perform work worth paying for.
+    const body = JSON.stringify({
+      gas: 1,
+      gasConsumed: 1_000_000_000_000_000_000,
+      result: { status: "success", data: 1 },
+    });
+    expect(gasFromLocalResponse(body, 100)).toBe(100);
+  });
+
+  it("CLAMPS the LEGACY gas field of a successful result to the same ceiling", () => {
+    // The same one-field bypass, reached through the older field name: a node that
+    // omits `gasConsumed` (pre-3.3.0, or a proxy that strips it) and answers
+    // `{gas: 1e18, result.status: "success"}` booked the whole figure — 500,000,010
+    // pondus for one read. Nothing may meter above the ceiling, whichever field the
+    // figure arrived in.
+    const body = JSON.stringify({ gas: 1_000_000_000_000_000_000, result: { status: "success", data: 1 } });
     expect(gasFromLocalResponse(body, 100)).toBe(100);
   });
 
@@ -486,7 +512,7 @@ describe("pythMeterMiddleware", () => {
 describe("pythMeterMiddleware — the read lane declares the ceiling it metered against", () => {
   /** A read app whose node answer is `body`, standing in for `routes/read.ts`:
    * the ROUTE resolves the effective ceiling (body override, uncapped, else
-   * config) and publishes it as `declaredGasLimit`, and the meter judges against
+   * config) and publishes it as `meteredGasCeiling`, and the meter judges against
    * whatever it published. The two responsibilities are tested where they live —
    * that the real route publishes the RIGHT figure is pinned by
    * `routes/read.test.ts`; that the meter honours the published figure is pinned
@@ -498,7 +524,7 @@ describe("pythMeterMiddleware — the read lane declares the ceiling it metered 
       // `null` means the route published nothing. It must be an explicit sentinel:
       // passing `undefined` would trigger the JS default parameter above and
       // silently test the 100M ceiling instead of the absent one.
-      if (declared !== null) c.set("declaredGasLimit", declared);
+      if (declared !== null) c.set("meteredGasCeiling", declared);
       return c.json(body);
     });
     return app;
@@ -760,5 +786,120 @@ describe("pythMeterMiddleware — batched local simulation (per-command attribut
     expect(t.gasReserved).toBe(0);
     expect(t.failedTransactions).toBe(0);
     expect(t.petitions).toBe(1); // metered as ONE simulated read, not a send
+  });
+});
+
+
+/**
+ * The metering BOUND, end to end: `routes/read.ts` + `pythMeterMiddleware` on the
+ * same app, because the defect lived in the SEAM between them. The route accepted
+ * an unbounded caller-declared ceiling and published it as the figure the meter
+ * judged against, so a caller could declare 1e18, have the node answer one unit
+ * below it, and book ~500,000,010 pondus for a single failed read against an
+ * honest read's ~10.8. The node knows the ceiling exactly — we hand it
+ * `meta.gasLimit` inside the very command — and the beneficiary is the slot that
+ * served the read, i.e. the author of the number. Stubs cannot catch that: each
+ * half was individually "correct".
+ */
+describe("read route + meter — metered gas is bounded by the OPERATOR's ceiling", () => {
+  /** The operator's configured figure. Everything below is asserted against THIS,
+   * never against what the caller declared. */
+  const OPERATOR_CEILING = 42_000_000;
+
+  const primary: SourceConfig = {
+    id: "stoachain-primary",
+    url: "https://primary.example",
+    role: "primary",
+    chain: "stoa",
+  };
+  const fallback: SourceConfig = {
+    id: "stoachain-fallback",
+    url: "https://fallback.example",
+    role: "fallback",
+    chain: "stoa",
+  };
+
+  /** The real route under the real meter, answering `nodeBodyText` verbatim.
+   * `readGasLimit` stands in for `config.readGasLimit` so the test touches no disk. */
+  function stack(l: PythLedger, nodeBodyText: string): Hono {
+    const app = new Hono();
+    app.use("*", pythMeterMiddleware(l, resolve));
+    registerRead(app, {
+      sources: { primary, fallback },
+      readGasLimit: OPERATOR_CEILING,
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(nodeBodyText, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ) as never,
+    });
+    return app;
+  }
+
+  const read = (app: Hono, body: unknown) =>
+    app.request("/stoachain/read", {
+      method: "POST",
+      headers: { "x-pythia-key": "K", "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  /** What that answer must weigh for a given metered gas figure (the node body is
+   * passed through verbatim, so it is also the response the meter measures). */
+  const expectPondus = (nodeBodyText: string, gasUsed: number) =>
+    round3(
+      pondus({
+        classBase: CLASS_BASE.read,
+        gasUsed,
+        responseBytes: Buffer.byteLength(nodeBodyText, "utf8"),
+      }),
+    );
+
+  it("meters a FAILED read at 0 when the caller declared 1e18 and the node answered just below it", async () => {
+    // THE DEFECT. Declared 1e18, "burned" 9e17: strictly below the CALLER's ceiling,
+    // so the old rule believed it and metered 10 + sqrt(9e17)/2 ≈ 474,342,097 pondus —
+    // ~44,000,000x an honest read. Against the OPERATOR's ceiling the same figure is
+    // impossible, so it is refused.
+    // (The review's 999999999999999999 is NOT usable here: float64 rounds it to exactly
+    // 1e18, which the existing `>= ceiling` rejection already caught — the vector needs
+    // a figure that is genuinely below the declared ceiling, which 9e17 is.)
+    const nodeBody =
+      '{"gas":1000000000000000000,"gasConsumed":900000000000000000,"result":{"status":"failure"}}';
+    const l = ledger();
+
+    await read(stack(l, nodeBody), { code: "(x)", gasLimit: 1_000_000_000_000_000_000 });
+
+    expect(l.total().pondus).toBe(expectPondus(nodeBody, 0));
+    expect(l.total().pondus).toBeLessThan(11); // no gas term at all, let alone 5e8
+  });
+
+  it("clamps a SUCCESSFUL read's absurd gasConsumed to the operator ceiling", async () => {
+    // `result.status: "success"` was a one-field bypass: the success branch had no
+    // ceiling check whatever, so the same 1e18 figure went through untouched. The
+    // bound must not depend on the node's own verdict about its own result.
+    const nodeBody = '{"gas":1,"gasConsumed":1000000000000000000,"result":{"status":"success","data":1}}';
+    const l = ledger();
+
+    await read(stack(l, nodeBody), { code: "(x)", gasLimit: 1_000_000_000_000_000_000 });
+
+    expect(l.total().pondus).toBe(expectPondus(nodeBody, OPERATOR_CEILING));
+    expect(l.total().pondus).toBeLessThan(5_000); // sqrt(42M)/2, not sqrt(1e18)/2
+  });
+
+  it("leaves an honest small burn untouched, failed or successful", async () => {
+    // REGRESSION LOCK. The bound is a ceiling, not a haircut: real work performed by
+    // the operator's hardware is still metered to the gas, which is the whole point of
+    // preferring `gasConsumed` (design D3). A clamp that rounded honest burns down
+    // would confiscate exactly what this field was adopted to pay for.
+    const failed = '{"gas":1,"gasConsumed":5,"result":{"status":"failure"}}';
+    const lf = ledger();
+    await read(stack(lf, failed), { code: "(x)" });
+    expect(lf.total().pondus).toBe(expectPondus(failed, 5));
+
+    const ok = '{"gas":1,"gasConsumed":7,"result":{"status":"success","data":1}}';
+    const lo = ledger();
+    await read(stack(lo, ok), { code: "(x)", gasLimit: 1_000_000_000_000_000_000 });
+    expect(lo.total().pondus).toBe(expectPondus(ok, 7));
   });
 });

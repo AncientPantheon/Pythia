@@ -8,6 +8,14 @@ import {
 } from "./batchStore.js";
 import { withBroadcastTransaction } from "./db.js";
 import { MAX_KEYS_PER_POLL, type MempoolSnapshot } from "./mempoolObserver.js";
+import { MAX_PLACEMENTS_PER_TICK } from "./batchStore.js";
+// Re-exported from its new home so this module stays the name every caller already
+// knows. It LIVES in batchStore.ts because `mempoolObserver.ts` derives its own
+// per-tick cap from it, and this file already imports the observer and dereferences
+// it at MODULE SCOPE (see MAX_KEYS_PER_MEMBER_QUERY) -- so importing it back from
+// there is an ESM cycle that TDZ-throws at boot under native ESM, while vitest's
+// lazy-getter transform hides it. Green tests, dead container. Keep it in a leaf.
+export { MAX_PLACEMENTS_PER_TICK };
 import type { PlacementStore } from "./placements.js";
 import type { TargetSubmitResult } from "./submitToTarget.js";
 import { isExpired } from "./ttl.js";
@@ -17,28 +25,6 @@ import { isExpired } from "./ttl.js";
  * silently truncates further inserts, so `BatchFiller` estimates headroom against
  * it rather than offering a node more than it can actually hold. */
 export const NODE_MEMPOOL_CAPACITY = 10_000;
-
-/**
- * The most items one `tick()` may READ and place, whatever the backlog or the fleet's
- * summed headroom (`docs/work/batch-scale-limits/design.md`, "Bounding per-tick work,
- * independent of backlog size").
- *
- * Derivation, not a guess: placement's job is to keep the mempool stocked FASTER than the
- * chain drains it, not to empty the queue instantly. Chain 0 consumes ~0.73 legs/sec —
- * ~11 legs per 15s tick — so 500 per tick (~33 legs/sec) is a ~45x margin over the drain
- * rate while bounding the QUEUED READ and the dial loop to ~20s of sequential dialling and
- * ~2 MB of parsed rows, whatever the backlog. Unbounded, an 8-node fleet reads up to
- * 8 x NODE_MEMPOOL_CAPACITY = 80,000 rows of ~4.2 KB signed command each: ~105 MB held
- * and ~17 minutes of dialling in a single tick at 25,000 legs.
- *
- * The pacing costs nothing: stocking a full 25,000-leg batch takes 50 ticks (~12 min)
- * against that batch's own ~14 h drain.
- *
- * Scope, stated honestly: this bounds steps 3 and 4 only. Step 5's reconcile still reads
- * every placed row with no limit and can issue an UPDATE per row — a 4-column projection
- * that never parses `cmd`, so a few MB rather than the ~105 MB above, but not bounded.
- */
-export const MAX_PLACEMENTS_PER_TICK = 500;
 
 /**
  * Request keys per `mempool/member` query — the SAME 100 the poll uses, imported
@@ -56,6 +42,16 @@ const MAX_KEYS_PER_MEMBER_QUERY = MAX_KEYS_PER_POLL;
  * legs, so confirming more than 500 convictions buys nothing this tick could act
  * on, and at {@link MAX_KEYS_PER_MEMBER_QUERY} keys a request that is 500/100 = 5.
  *
+ * FLOORED, and that is not cosmetic. Both inputs are figures their own docblocks
+ * invite re-deriving — the per-tick bound from the chain's drain rate, the chunk
+ * size from whatever the node operator next asks for — and the moment they stop
+ * dividing exactly this becomes a FRACTION. A fractional budget spent one request
+ * at a time never lands on any particular value, so a guard that watched for one
+ * (`=== 0`) never fired at all and the cap silently became `ceil(C/100)`: 250
+ * POSTs a tick for a 25,000-leg conviction cohort, aimed at ONE node. The guard in
+ * `sparedByNode` is `<= 0` for the same reason, as the second layer: a whole
+ * number here, and an exhaustion test that cannot be stepped over there.
+ *
  * The cap matters because convictions are not bounded by anything else: a cohort
  * crossing the threshold together can be thousands of legs, and `ceil(C/100)` would
  * put 20 extra POSTs on a node for a 2,000-leg cohort and 250 for the full 25,000
@@ -63,7 +59,9 @@ const MAX_KEYS_PER_MEMBER_QUERY = MAX_KEYS_PER_POLL;
  * Convictions past the cap simply keep today's threshold-only verdict, which is the
  * behaviour the endpoint is REPLACING, so degradation is never worse than today.
  */
-export const MAX_MEMBER_QUERIES_PER_TICK = MAX_PLACEMENTS_PER_TICK / MAX_KEYS_PER_MEMBER_QUERY;
+export const MAX_MEMBER_QUERIES_PER_TICK = Math.floor(
+  MAX_PLACEMENTS_PER_TICK / MAX_KEYS_PER_MEMBER_QUERY,
+);
 
 const DEFAULT_INTERVAL_MS = 15_000;
 
@@ -100,6 +98,36 @@ const TARGET_STRIKES_PER_TICK = 3;
  * every tick.
  */
 const ITEM_STRIKES = 3;
+
+/**
+ * Consecutive TICKS in which a target answers no membership query at all before the
+ * threshold's verdict stands anyway for the legs placed on it.
+ *
+ * A failed query is a silence, not an answer, so the chunk is spared — see
+ * `sparedByNode`. The question is how long that amnesty may last, and the answer cannot
+ * be "forever": the only host that can answer "are you holding this key" is the SUSPECT
+ * NODE ITSELF (`index.ts` wires the lane per-target, because no other node could answer
+ * it). A target that is `enabled` but unreachable stays in `targets()` indefinitely —
+ * `resolveBroadcastTargets` filters on `enabled`, never on reachability — so the STRANDED
+ * branch never fires for it either. Permanent amnesty therefore means the leg is convicted
+ * every tick, spared every tick, and never requeued: it stays `placed`, where `sweepExpired`
+ * does not look, until the 7-day abandoned prune DELETES the batch, while the caller polling
+ * its status is told `placed` throughout. The transaction is lost, silently, and that is
+ * strictly worse than before this endpoint existed — the threshold alone would have
+ * re-offered it to a live node. It breaks the governing rule in writing: an endpoint that
+ * errors must fall back to TODAY's behaviour, and permanent amnesty is not today's behaviour.
+ *
+ * Three, the same figure and the same reasoning as {@link TARGET_STRIKES_PER_TICK} and
+ * {@link ITEM_STRIKES}: one failure cannot tell a blip — a restart, a GC pause, a deploy,
+ * one dial timeout — from an endpoint that is never going to answer (a pre-3.3.0 node 404s
+ * on this path deterministically). A RUN of them can. At the 15s cadence that is ~30s of
+ * continuous silence from a node already given a 10s dial attempt per tick, against a leg
+ * that has by then waited out the whole presumed-lost threshold (>= 30 min), so the grace
+ * costs under 0.2% of the wait it is added to and the verdict is reached in well under a
+ * minute. Consecutive, not cumulative: any answered query clears it, because a node that
+ * answers has proved it answers.
+ */
+const MEMBER_QUERY_SILENT_TICKS = 3;
 
 /**
  * FLOOR under how long a PLACED-but-unmined leg is left alone before the filler
@@ -294,6 +322,16 @@ export class BatchFiller {
    * appear only for items that have failed, are deleted on success, and the whole map is
    * cleared by the hourly prune. See {@link ITEM_STRIKES}. */
   private readonly itemStrikes = new Map<string, number>();
+  /** Consecutive TICKS in which a target answered no membership query, by target id —
+   * the bound on the amnesty a silence buys (see {@link MEMBER_QUERY_SILENT_TICKS}).
+   * Entries appear only for a target that has failed to answer and are DELETED the moment
+   * it answers one, so the map is bounded by the fleet size.
+   *
+   * Deliberately NOT cleared by the hourly prune, unlike {@link itemStrikes} right above:
+   * that map is cleared to RETRY a deferred row hourly, whereas clearing this one would
+   * hand a node that has never answered a fresh amnesty every hour — re-opening, once an
+   * hour forever, exactly the silent loss the bound exists to close. */
+  private readonly memberQuerySilentTicks = new Map<string, number>();
 
   constructor(opts: BatchFillerOptions) {
     this.batches = opts.batches;
@@ -354,14 +392,21 @@ export class BatchFiller {
    *
    * A THROW means the request failed as a whole (the client throws rather than
    * returning an empty map, because "the node did not answer" and "the node is not
-   * holding these" demand opposite actions). Every key in that chunk is then SPARED
-   * for this tick: no membership-based decision is made, and nothing is re-offered.
-   * That is the cheaper error. A genuinely lost leg waits one more 15s tick and is
+   * holding these" demand opposite actions). Every key in that chunk is then SPARED:
+   * no membership-based decision is made, and nothing is re-offered. That is the
+   * cheaper error for a BLIP. A genuinely lost leg waits one more 15s tick and is
    * reconsidered then — conviction is sticky, because age only grows — whereas
    * re-offering on silence duplicates up to a whole cohort of healthy legs into
-   * second mempools, which is the failure that has actually happened. A target that
-   * is permanently silent is also the case the STRANDED branch already covers the
-   * moment an operator takes it out of the fleet.
+   * second mempools, which is the failure that has actually happened.
+   *
+   * The amnesty is BOUNDED at {@link MEMBER_QUERY_SILENT_TICKS} consecutive ticks,
+   * and that bound is not a detail: the only host that can answer is the suspect node
+   * itself, so a permanent amnesty is a permanently un-requeued leg on a node nobody
+   * can reach, left `placed` where `sweepExpired` never looks until the 7-day prune
+   * deletes it. Past the bound the threshold's own verdict stands, which is exactly
+   * today's behaviour — the fail-safe the design demands of every endpoint here. The
+   * STRANDED branch only covers the day an operator takes the node out of the fleet,
+   * which may never come.
    *
    * Bounded by {@link MAX_MEMBER_QUERIES_PER_TICK}, chunked at
    * {@link MAX_KEYS_PER_MEMBER_QUERY}, and SEQUENTIAL like the poll's chunks — these
@@ -403,12 +448,24 @@ export class BatchFiller {
       groups.set(groupKey, group);
     }
 
+    // Which targets answered at least one query this tick, and which only ever threw. A
+    // target is charged ONE silent tick, not one per chunk: the silence is a property of
+    // the node, and a target with five chunks would otherwise burn its whole amnesty
+    // inside a single tick. Any answer at all clears it.
+    const answered = new Set<string>();
+    const silent = new Set<string>();
+
     let budget = MAX_MEMBER_QUERIES_PER_TICK;
     for (const group of groups.values()) {
       for (let i = 0; i < group.rows.length; i += MAX_KEYS_PER_MEMBER_QUERY) {
         // Out of budget: every remaining conviction keeps the threshold's verdict, which
         // is the behaviour this endpoint replaces rather than a new failure mode.
-        if (budget === 0) return spared;
+        //
+        // `<= 0`, never `=== 0`: see {@link MAX_MEMBER_QUERIES_PER_TICK}. An equality
+        // test on a running total is only sound while that total is an integer, which is
+        // a property of two constants rather than of this loop. The sibling guard in
+        // `mempoolObserver`'s split budget is `<= 0` for the same reason.
+        if (budget <= 0) return spared;
         budget -= 1;
         const chunk = group.rows.slice(i, i + MAX_KEYS_PER_MEMBER_QUERY);
         try {
@@ -418,54 +475,87 @@ export class BatchFiller {
             group.chainId,
             fetchImpl,
           );
+          answered.add(group.target.id);
           for (const row of chunk) {
             if (memberships.get(row.requestKey) === "pending") spared.add(row.requestKey);
           }
         } catch {
-          for (const row of chunk) spared.add(row.requestKey);
+          silent.add(group.target.id);
+          // Spared only while this target still has grace. Computed against what the
+          // count WILL be once this tick is charged below, so every chunk of the same
+          // target gets the same answer within a tick.
+          const silentTicks = (this.memberQuerySilentTicks.get(group.target.id) ?? 0) + 1;
+          if (silentTicks < MEMBER_QUERY_SILENT_TICKS) {
+            for (const row of chunk) spared.add(row.requestKey);
+          }
         }
       }
     }
+
+    for (const targetId of silent) {
+      if (answered.has(targetId)) continue;
+      this.memberQuerySilentTicks.set(
+        targetId,
+        (this.memberQuerySilentTicks.get(targetId) ?? 0) + 1,
+      );
+    }
+    // Consecutive, so an answer wipes the run rather than pausing it.
+    for (const targetId of answered) this.memberQuerySilentTicks.delete(targetId);
+
     return spared;
   }
 
   /**
-   * Replace the per-target headroom ESTIMATE with what each node says about itself
-   * (`GET mempool/status` — design D5, announcement item 2).
+   * What each node says about ITS OWN occupancy on ONE chain (`GET mempool/status` —
+   * design D5, announcement item 2), as free slots by target id. A target absent from
+   * the returned map has no reading and keeps the estimate.
+   *
+   * ## The answer is about ONE CHAIN, and only that chain may use it
+   *
+   * The endpoint names a chain in its path, and chainweb keeps a SEPARATE mempool per
+   * chain, each with its own `maxNumPending`. So this is a reading for `chainId` and
+   * nothing else, which is why it is returned as a value keyed to that chain by the
+   * caller rather than written over a per-target figure that gates every chain. It was
+   * written over that figure once: with two live batches on different chains, a node
+   * whose CHAIN 0 mempool was busy with other clients published 0 free slots, and the
+   * tick then placed nothing for a chain-5 backlog — indefinitely, because the chain
+   * being read is re-derived the same way every tick. A reading that does not apply is
+   * a delivery stall, not caution.
    *
    * ## The budget is the point (design R3)
    *
    * At most ONE GET per target per tick: six for today's six slots, and the figure
-   * does not move with the backlog, the number of batches, or the number of keys.
-   * Asking per placed key instead would be ceil(25,000/100) = 250 extra requests
-   * every 15 seconds at the backlog this filler routinely holds — worse than the
-   * blindness it would cure. Issued CONCURRENTLY, unlike the observer's sequential
-   * poll chunks: that loop is sequential to stop one node being handed many bodies
-   * at once, whereas these are one request each to DIFFERENT nodes, so the only
-   * thing serializing them would buy is T dial timeouts in a row on a dead fleet.
+   * does not move with the backlog, the number of batches, the number of keys, or the
+   * number of CHAINS the queue spans. Asking per chain would be ten times the budget
+   * and asking per placed key would be ceil(25,000/100) = 250 extra requests every 15
+   * seconds — both worse than the blindness they would cure. Issued CONCURRENTLY,
+   * unlike the observer's sequential poll chunks: that loop is sequential to stop one
+   * node being handed many bodies at once, whereas these are one request each to
+   * DIFFERENT nodes, so the only thing serializing them would buy is T dial timeouts in
+   * a row on a dead fleet.
    *
    * ## Fail-safe, non-negotiable (D5)
    *
-   * `null` — the client's documented answer to any failure or unexpected shape —
-   * and a throw from a mis-wired injection BOTH leave that target's estimate
-   * untouched, i.e. exactly today's behaviour for that target. A node that cannot
-   * answer must never become a node we refuse to use.
+   * `null` — the client's documented answer to any failure or unexpected shape — and a
+   * throw from a mis-wired injection BOTH leave that target out of the map, i.e.
+   * exactly today's estimate for that target. A node that cannot answer must never
+   * become a node we refuse to use.
    *
    * ## Do NOT subtract our own keys from a real reading
    *
-   * Our placements are already inside the node's `pending` count — we are one of
-   * its clients. Subtracting them again would charge every leg twice and silently
-   * halve throughput, and nothing downstream would look wrong.
+   * Our placements are already inside the node's `pending` count — we are one of its
+   * clients. Subtracting them again would charge every leg twice and silently halve
+   * throughput, and nothing downstream would look wrong.
    */
-  private async applyNodeReportedHeadroom(
-    headroom: Map<string, number>,
+  private async readNodeReportedHeadroom(
     targets: Array<{ id: string; url: string }>,
     chainId: number | undefined,
-  ): Promise<void> {
+  ): Promise<Map<string, number>> {
+    const reported = new Map<string, number>();
     const statusFn = this.mempoolStatusFn;
     // Nothing queued means no chain to ask about and nothing to place anyway, so the
     // tick spends NO request at all — an idle fleet is the steady state of most ticks.
-    if (!statusFn || chainId === undefined) return;
+    if (!statusFn || chainId === undefined) return reported;
     const fetchImpl = this.fetchImpl ?? globalThis.fetch;
 
     const readings = await Promise.all(
@@ -482,8 +572,9 @@ export class BatchFiller {
       if (!reading) continue;
       // Floored at 0: a node past its own ceiling has no room, and a negative would
       // be arithmetic nobody downstream is expecting.
-      headroom.set(targetId, Math.max(0, reading.capacity - reading.pending));
+      reported.set(targetId, Math.max(0, reading.capacity - reading.pending));
     }
+    return reported;
   }
 
   private async drain(): Promise<void> {
@@ -535,17 +626,51 @@ export class BatchFiller {
     const stillQueued: Array<{ batchId: string; chainId: number; item: BatchItem }> =
       totalHeadroom > 0 ? this.batches.allQueuedAcrossBatches(readLimit) : [];
 
-    // Step 3b: the node's OWN occupancy replaces the estimate wherever it can be had.
+    // Step 3b: the node's OWN occupancy replaces the estimate, FOR ONE CHAIN, wherever it
+    // can be had.
     //
     // After the read, not before, and that is a deliberate trade. The query names a
-    // CHAIN, and the only thing that says which chain this tick is working is the queued
+    // CHAIN, and the only thing that says which chains this tick could work is the queued
     // read itself; asking about all ten chains per target would multiply the GET budget
     // by ten, against a fleet whose request count we promised not to raise. So the READ
     // stays bounded by exactly today's figure (an upper bound, itself capped by
     // MAX_PLACEMENTS_PER_TICK), while PLACEMENT obeys the node. The cost is that a tick
     // can read rows it then declines to place — the same shape the per-tick bound already
     // has, and rows are cheap next to a silently truncated insert.
-    await this.applyNodeReportedHeadroom(headroom, currentTargets, stillQueued[0]?.chainId);
+    //
+    // WHICH chain, and the limits of the answer: the queued read is FIFO across all
+    // batches (`ORDER BY seq`) and every row carries its own `chain_id`, so the head row's
+    // chain is simply the oldest waiting leg's chain — not a statement about the tick. One
+    // GET per target buys a reading for that one chain, and `readingChainId` is what keeps
+    // it there: legs of any OTHER chain are placed on exactly today's constant-based
+    // estimate. Applying the reading to all of them instead is a delivery stall (see
+    // `readNodeReportedHeadroom`), and reading every chain is a budget breach.
+    const readingChainId = stillQueued[0]?.chainId;
+    const nodeReported = await this.readNodeReportedHeadroom(currentTargets, readingChainId);
+
+    /**
+     * How many more legs OF THIS CHAIN this target may be offered: the node's own figure
+     * when it answered for this chain, otherwise today's estimate. Per (target, chain)
+     * rather than per target, because that is the unit a mempool actually is.
+     */
+    const allowanceOf = (targetId: string, chainId: number): number =>
+      chainId === readingChainId
+        ? (nodeReported.get(targetId) ?? headroom.get(targetId) ?? 0)
+        : (headroom.get(targetId) ?? 0);
+
+    /** Charge one placed leg to whichever of the two figures authorised it. */
+    const spendAllowance = (targetId: string, chainId: number): void => {
+      if (chainId === readingChainId && nodeReported.has(targetId)) {
+        nodeReported.set(targetId, (nodeReported.get(targetId) ?? 0) - 1);
+      } else {
+        headroom.set(targetId, (headroom.get(targetId) ?? 0) - 1);
+      }
+    };
+
+    /** Whether this target could still take a leg of SOME chain — the estimate for the
+     * chains it gave no reading for, the reading for the one it did. */
+    const hasAnyAllowance = (targetId: string): boolean =>
+      (headroom.get(targetId) ?? 0) > 0 || (nodeReported.get(targetId) ?? 0) > 0;
 
     // Step 4: drip-feed those queued items onto targets with headroom, in
     // targets()'s own order, preferring a target other than the item's own
@@ -603,21 +728,30 @@ export class BatchFiller {
       if ((this.itemStrikes.get(itemKey) ?? 0) >= ITEM_STRIKES) continue;
       const eligible = currentTargets.filter(
         (t) =>
-          (headroom.get(t.id) ?? 0) > 0 &&
+          allowanceOf(t.id, chainId) > 0 &&
           (strikes.get(t.id) ?? 0) < TARGET_STRIKES_PER_TICK,
       );
-      // Every target is out of headroom or struck out, and neither can recover within this
-      // tick (headroom only falls, strikes only rise), so nothing further can be placed —
-      // `break` rather than `continue`, because iterating the remaining rows is pure waste.
-      if (eligible.length === 0) break;
+      if (eligible.length === 0) {
+        // Nothing can take a leg of THIS chain. That no longer implies nothing can be
+        // placed at all: the allowance that blocked it may be a reading for one chain,
+        // while the rows behind this one are on chains still running on the estimate.
+        // So `break` only once EVERY target is struck out or out of allowance on every
+        // chain — neither of which can recover within this tick (allowances only fall,
+        // strikes only rise) — and otherwise skip this row and keep going.
+        if (currentTargets.every(
+          (t) => (strikes.get(t.id) ?? 0) >= TARGET_STRIKES_PER_TICK || !hasAnyAllowance(t.id),
+        )) {
+          break;
+        }
+        continue;
+      }
       // Re-placed items still avoid the target that already has them — unless it
       // is the only one left, which is what `preferred.length === 0` means here.
       const preferred = eligible.filter((t) => t.id !== item.targetId);
       const pool = preferred.length > 0 ? preferred : eligible;
       const target = pool[rotation++ % pool.length]!;
 
-      const remaining = headroom.get(target.id) ?? 0;
-      headroom.set(target.id, remaining - 1);
+      spendAllowance(target.id, chainId);
 
       const result = await this.submitFn(target, [item.cmd], chainId, this.fetchImpl ?? globalThis.fetch);
       if (result.accepted === 1 && result.keys?.[0]) {
@@ -644,6 +778,17 @@ export class BatchFiller {
         // the target, left the row queued and re-offered it — 3 attempts 15 s
         // apart, every hour, forever. A StoaChain node operator measured exactly
         // that signature on 2026-12-28 before the node was OOM-killed.
+        //
+        // ONLY the strong flag reaches this branch, and that asymmetry is the whole
+        // point. `markMined` DELETEs the row and its signed command and increments
+        // `mined_count`, so this branch is irreversible and tells the caller the leg
+        // landed; `submitToTarget` therefore sets `alreadyOnChain` only for the one
+        // wording a real node has actually been OBSERVED to use, and only on a 4xx.
+        // Its guessed siblings arrive as `possiblyAlreadyOnChain` and are handled below
+        // as what they provably are — a deterministic refusal — leaving the row queued
+        // for `sweepExpired` to adjudicate honestly. A false "mined" is a silent,
+        // unrecoverable loss of a transaction; a false "expired-undelivered" only makes
+        // a caller re-sign work that had in fact landed. Wasteful beats silent.
         //
         // The target answered, so its strike count resets like any other answer,
         // and the item is plainly not poisoned.
@@ -675,9 +820,18 @@ export class BatchFiller {
         //
         // `undefined` is NOT this path. It means "not classified" (wave 1 left it so on
         // the unchanged malformed-2xx path), and absence must keep today's behaviour.
+        //
+        // `possiblyAlreadyOnChain` exhausts them too, and on its OWN rather than by
+        // leaning on the `retryable: false` that today's 4xx-only derivation happens to
+        // set alongside it. The flag means the node adjudicated THESE bytes with a
+        // wording that might mean "already mined": that is never evidence enough to
+        // delete the row (see the branch above), but it is always evidence enough to stop
+        // spending the fleet's round trips re-offering it on a timer.
         this.itemStrikes.set(
           itemKey,
-          result.retryable === false ? ITEM_STRIKES : (this.itemStrikes.get(itemKey) ?? 0) + 1,
+          result.retryable === false || result.possiblyAlreadyOnChain === true
+            ? ITEM_STRIKES
+            : (this.itemStrikes.get(itemKey) ?? 0) + 1,
         );
       }
     }

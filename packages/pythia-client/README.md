@@ -22,7 +22,7 @@ surface behind a small typed `PythiaClient` over a configurable base URL:
 
 ## Status
 
-`3.2.0` on public npmjs — proprietary release, all rights reserved (see
+`3.3.0` on public npmjs — proprietary release, all rights reserved (see
 [LICENSE](./LICENSE)). Ships the
 `PythiaClient` class wrapping the keyless gateway endpoints (`read`, `send`,
 `poll`, `health`) over a configurable base URL with an injectable `fetchImpl`,

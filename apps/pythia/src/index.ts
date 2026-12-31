@@ -53,7 +53,7 @@ import { BatchStore } from "./broadcast/batchStore.js";
 import { BatchFiller } from "./broadcast/batchFiller.js";
 import { registerBatch } from "./routes/batch.js";
 import { submitShardToTarget } from "./broadcast/submitToTarget.js";
-import { mempoolMember, mempoolStatus } from "./chainweb/mempool.js";
+import { mempoolMemberOnNode, mempoolStatusOnNode } from "./chainweb/mempool.js";
 import { resolveBroadcastTargets } from "./broadcast/targets.js";
 import { loadConfigFromDisk } from "./config/index.js";
 import { loadHubConfig, HubServiceClient } from "./hub/serviceClient.js";
@@ -272,17 +272,26 @@ export const batchFiller = new BatchFiller({
   // these two lines the filler silently falls back to a blind capacity constant
   // and a time-only conviction heuristic.
   //
-  // `primary === fallback` is deliberate, not a copy-paste: both questions are
-  // about THIS target's own mempool, so no other host could answer them — a
-  // failover would answer a different node's question and manufacture exactly
-  // the verdict we must never manufacture. Accepted cost: `dial` walks its list,
-  // so a target in TRANSPORT failure is attempted twice before we give up. A node
-  // that answers is asked exactly once, and a node that does not answer is down
-  // anyway, so this costs a dead node nothing and a live one nothing.
+  // The SINGLE-HOST entry points, deliberately: both questions are about THIS
+  // target's own mempool, so no other host could answer them — a failover would
+  // answer a different node's question and manufacture exactly the verdict we must
+  // never manufacture.
+  //
+  // This was once expressed as `primary: target, fallback: target`, which reads to a
+  // human as "one host" and to `dial` as a two-entry list it walks TWICE. The comment
+  // here claimed that cost was nothing, on the grounds that "a node that does not
+  // answer is down anyway" — which is wrong for the one case that matters. A node that
+  // ACCEPTS the connection and never responds (a node under memory pressure, the state
+  // we put a partner's node into on 2026-12-28) is not refused and not answered: each
+  // attempt burns the full 10s dial timeout before counting as a transport failure. The
+  // budgeted T status GETs became 2T, the 5-POST member budget became 10, and the
+  // sequential member path added 5 chunks x 2 attempts x 10 s = 100 s to one tick —
+  // every request of it aimed at the node already struggling. A hung target is now
+  // asked exactly ONCE per status read and once per member chunk.
   mempoolStatusFn: (target, chainId, fetchImpl) =>
-    mempoolStatus(chainId, { primary: target, fallback: target, fetchImpl }),
+    mempoolStatusOnNode(chainId, { node: target, fetchImpl }),
   mempoolMemberFn: (requestKeys, target, chainId, fetchImpl) =>
-    mempoolMember(requestKeys, chainId, { primary: target, fallback: target, fetchImpl }),
+    mempoolMemberOnNode(requestKeys, chainId, { node: target, fetchImpl }),
 });
 
 // The verifier registry: the ancient-admin-curated Apollo-ownership verify

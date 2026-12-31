@@ -15,10 +15,19 @@ const OPERATIONAL = OPERATIONAL_PATH;
  * and ONLY when the Pact call SUCCEEDED. 0 for anything else, including a non-Pact shape or
  * a non-JSON body.
  *
- * `declaredGasLimit` is the ceiling THIS call declared (`meta.gasLimit` of the cmd that was
- * sent). It is only consulted on a FAILED result, where `gasConsumed` is believed solely when
- * it is strictly below that ceiling — see "THE CEILING RULE" below. Callers that cannot know
- * the ceiling pass nothing and get today's failure behaviour (0).
+ * `meterCeiling` is the most gas this call may be METERED for: the ceiling it declared to the
+ * node (`meta.gasLimit` of the cmd that was sent), already capped by whoever calls this at a
+ * figure the OPERATOR owns. On a FAILED result `gasConsumed` is believed solely when it is strictly
+ * below it; on a SUCCESSFUL one the figure is clamped to it — see "THE CEILING RULE" below.
+ * Callers that cannot know the ceiling pass nothing and get today's failure behaviour (0).
+ *
+ * It is deliberately NOT named `declaredGasLimit` any more. A CALLER may raise what we ASK
+ * the node for (`routes/read.ts` honours an unbounded body override, and must); nobody but
+ * the operator may raise what we are willing to PAY for. The two were one figure, and the
+ * node that answers `gasConsumed` receives `meta.gasLimit` inside the very command we send
+ * it — so it knew the ceiling exactly, could sit just below it, and a body carrying
+ * `gasLimit: 1e18` metered ~474,000,000 pondus for ONE failed read against an honest read's
+ * ~10.8, credited to the slot that authored the number.
  *
  * WHY THE SUCCESS GUARD EXISTS (2026-09 over-mint incident):
  *
@@ -61,15 +70,38 @@ const OPERATIONAL = OPERATIONAL_PATH;
  * `gasConsumed` could itself be the declared ceiling on some node build, and nothing in the
  * response proves otherwise — a stale node that renamed `gas` into `gasConsumed` reports the
  * identical bytes a truthful one does. So on a result that is NOT "success", `gasConsumed` is
- * accepted only when the ceiling DECLARED for that very call is known and the figure is
- * strictly below it. `gasConsumed >= declaredGasLimit` on an abort is exactly the pre-3.3.0
- * bogus signature — "the node charged the whole limit for work it did not do" — which is the
- * shape of the ~33,000 Stoicism over-mint, so it is refused. This is a REJECTION, not a clamp:
- * clamping to the ceiling would be a no-op precisely where the vector lives, while rejecting
- * catches the bogus case and leaves an honest small burn untouched (99 of a declared 100 still
- * meters 99). An UNKNOWN ceiling — undefined, 0 (what `gasLimitsForCmds` returns for a
- * malformed cmd), non-finite or negative — is never read as "trust the node"; it returns 0,
+ * accepted only when the ceiling for that very call is known and the figure is strictly below
+ * it. `gasConsumed >= meterCeiling` on an abort is exactly the pre-3.3.0 bogus signature —
+ * "the node charged the whole limit for work it did not do" — which is the shape of the
+ * ~33,000 Stoicism over-mint, so it is refused. On the FAILURE branch that is a REJECTION, not
+ * a clamp: clamping to the ceiling would be a no-op precisely where the vector lives, while
+ * rejecting catches the bogus case and leaves an honest small burn untouched (99 of a declared
+ * 100 still meters 99). An UNKNOWN ceiling — undefined, 0 (what `gasLimitsForCmds` returns for
+ * a malformed cmd), non-finite or negative — is never read as "trust the node"; it returns 0,
  * today's behaviour.
+ *
+ * THE SUCCESS BRANCH IS CLAMPED, NOT EXEMPT:
+ *
+ * A success that spent its whole budget is a real measurement, so it cannot be rejected the way
+ * a failure is — but it cannot be believed ABOVE the ceiling either, because burning more than
+ * the limit is impossible. Taking the node's figure verbatim made `result.status: "success"` a
+ * ONE-FIELD BYPASS of this entire rule: the same `gasConsumed: 1e18` that the failure branch
+ * refuses was metered in full. So both branches are bounded by the same figure, by the only two
+ * means each admits: the failure refuses, the success clamps. The LEGACY `gas` path is clamped
+ * with them — it is the identical bypass reached through the older field name.
+ *
+ * WHY THE BOUND IS THE CALLER'S FIGURE *CAPPED BY THE OPERATOR*, NOT THE CALLER'S FIGURE:
+ *
+ * The ceiling has to be the one the command actually carried — that is what makes the
+ * whole-ceiling signature recognisable — but a figure the CALLER chose is no bound at all when
+ * the caller can choose 1e18 and the node answering is handed that figure in the command. The
+ * resolution lives in `routes/read.ts`: it still sends the caller's own `gasLimit` to the node
+ * (a metering bound must not change what the node executes) and publishes
+ * `min(declared, config.readGasLimit)` as `meteredGasCeiling`. Bounded above by an operator's
+ * number, the residual exposure is `10 + sqrt(config.readGasLimit)/2` per failed read, which is
+ * a figure the operator chose and can lower. It is NOT re-derived here: a second copy of the
+ * override-vs-config rule would drift, and resolving it here would mean a synchronous config
+ * read per metered response (220 of them on one simulate batch).
  *
  * THE TRADE-OFF, WHICH IS DELIBERATE — DO NOT "FIX" THE UNDER-METERING:
  *
@@ -81,8 +113,8 @@ const OPERATIONAL = OPERATIONAL_PATH;
  *     Stoicism and has already cost ~33,000;
  *   - with a 100,000,000 ceiling on reads (`DEFAULT_READ_GAS_LIMIT`), a genuine out-of-gas is
  *     pathological anyway — `/local` charges no chain gas and the ceiling is generous.
- * The success path is untouched by this rule on purpose (see above): it is a failure-only
- * signature, and nothing about successful metering changes.
+ * The under-metering is failure-only: a success still meters every gas it reports, up to the
+ * ceiling.
  *
  * What the rule does NOT solve: a node that lies by reporting a figure just BELOW the ceiling
  * is indistinguishable from an honest one at this layer, whatever limit we compare against.
@@ -93,7 +125,7 @@ const OPERATIONAL = OPERATIONAL_PATH;
  * petitions. Scale of honest traffic is UNCHANGED — a real burn of 5 is pondus-equivalent to
  * the single digits honest reads already reported — so `pondus_version` does not move.
  */
-export function gasFromLocalResponse(bodyText: string, declaredGasLimit?: number): number {
+export function gasFromLocalResponse(bodyText: string, meterCeiling?: number): number {
   try {
     const body = JSON.parse(bodyText) as {
       gas?: unknown;
@@ -101,30 +133,35 @@ export function gasFromLocalResponse(bodyText: string, declaredGasLimit?: number
       result?: { status?: unknown };
     };
     const succeeded = body?.result?.status === "success";
+    // The most gas this answer may be metered for, known or not. Resolved once, above
+    // both the new-field and legacy branches, because NOTHING may meter above it.
+    const ceilingKnown =
+      typeof meterCeiling === "number" && Number.isFinite(meterCeiling) && meterCeiling > 0;
+    const atMostCeiling = (gas: number): number =>
+      ceilingKnown ? Math.min(gas, meterCeiling) : gas;
     // v3.3.0-stoa1 real burn. Guarded as tightly as `gas`: a finite, non-negative NUMBER or
     // it is not a figure at all, and the legacy path below decides instead. Negative is
     // rejected outright — it could only ever drag a slot's reported work DOWN.
     const consumed = body?.gasConsumed;
     if (typeof consumed === "number" && Number.isFinite(consumed) && consumed >= 0) {
-      // A SUCCESSFUL call's burn is taken as reported, ceiling included: spending the
-      // whole declared budget and still succeeding is a legitimate measurement.
-      if (succeeded) return consumed;
-      // A FAILED call is only believed BELOW its declared ceiling. `>=` is the
-      // pre-3.3.0 bogus signature; an unknown ceiling is never trusted. See the
-      // "THE CEILING RULE" section above for why this deliberately under-meters a
-      // genuine out-of-gas abort.
-      const ceilingKnown =
-        typeof declaredGasLimit === "number" &&
-        Number.isFinite(declaredGasLimit) &&
-        declaredGasLimit > 0;
-      return ceilingKnown && consumed < declaredGasLimit ? consumed : 0;
+      // A SUCCESSFUL call's burn is taken as reported up TO the ceiling: spending the
+      // whole budget and still succeeding is a legitimate measurement, but burning
+      // MORE than the ceiling is not a measurement at all, so it is clamped. Without
+      // this, `result.status: "success"` was a one-field bypass of the whole rule.
+      if (succeeded) return atMostCeiling(consumed);
+      // A FAILED call is only believed BELOW the ceiling. `>=` is the pre-3.3.0 bogus
+      // signature; an unknown ceiling is never trusted. See "THE CEILING RULE" above
+      // for why this deliberately under-meters a genuine out-of-gas abort.
+      return ceilingKnown && consumed < meterCeiling ? consumed : 0;
     }
     // No real-burn field (older node, stripped field, non-Pact body): today's behaviour,
     // unchanged. Only an explicit "success" is evidence that work was performed; an explicit
     // "failure", an absent/unrecognised status, or a non-Pact body contributes nothing.
     if (!succeeded) return 0;
     const g = body.gas;
-    return typeof g === "number" && Number.isFinite(g) && g > 0 ? g : 0;
+    // Clamped too: the bypass is the same one through the older field name. A node that
+    // omits `gasConsumed` and reports `gas` far above the ceiling is not measuring.
+    return typeof g === "number" && Number.isFinite(g) && g > 0 ? atMostCeiling(g) : 0;
   } catch {
     return 0;
   }
@@ -135,12 +172,13 @@ export function gasFromLocalResponse(bodyText: string, declaredGasLimit?: number
  * {@link gasFromLocalResponse} needs to recognise the "node charged the whole limit"
  * signature on a failure.
  *
- * It mirrors `routes/read.ts`: a VALID body override wins, else the configured default.
- * The override must be honoured because that route accepts it UNCAPPED — metering a
- * caller who declares 1,000,000 against the 100M default would let a stale node's
- * whole-ceiling figure through as an "honest" ~500-pondus burn, the same farm one body
- * field away. An invalid override never reaches here: the route 400s it before any node
- * call, and the meter skips >=400.
+ * It mirrors `routes/read.ts`: a VALID body override wins, else the configured default,
+ * and the published figure is CAPPED at the operator's own ceiling. A LOWER override must
+ * still be honoured — metering a caller who declares 1,000,000 against the 100M default
+ * would let a stale node's whole-ceiling figure through as an "honest" ~500-pondus burn,
+ * the same farm one body field away — while a HIGHER one may raise only what we ask the
+ * node for, never what we meter. An invalid override never reaches here: the route 400s it
+ * before any node call, and the meter skips >=400.
  *
  * Request-body JSON is CACHED by Hono (the send branch already re-reads it after
  * `next()`), so this adds no I/O and no node request. Unreadable body → the default.
@@ -235,12 +273,12 @@ export interface SlotMeter {
  *    command, each weighed exactly as the equivalent single read. Its own branch, ahead
  *    of `send`: nothing is submitted here, so a `cmds`-shaped body must never be booked
  *    as a relay.
- * The ceiling a failed read's `gasConsumed` is judged against is NOT resolved here.
- * `routes/read.ts` owns that rule (body override, uncapped, else `config.readGasLimit`)
- * and publishes the figure it actually put in the command as `declaredGasLimit` on the
- * context. Re-deriving it here would be a second copy of one rule, free to drift — and
- * a drifted copy judges a burn against a ceiling no command ever carried. An absent
- * value is an UNKNOWN ceiling, which the guard meters as 0 rather than trusting.
+ * The ceiling a read's `gasConsumed` is bounded by is NOT resolved here. `routes/read.ts`
+ * owns that rule (body override, else `config.readGasLimit`, CAPPED at the operator's own
+ * figure) and publishes it as `meteredGasCeiling` on the context. Re-deriving it here
+ * would be a second copy of one rule, free to drift — and a drifted copy judges a burn
+ * against a ceiling no command ever carried. An absent value is an UNKNOWN ceiling, which
+ * the guard meters as 0 rather than trusting.
  *
  * It reads only response gas/bytes and the caller's own `gasLimit` — it never
  * signs, holds keys, or broadcasts. Metering is best-effort: any failure inside
@@ -319,17 +357,20 @@ export function pythMeterMiddleware(
         const bodyText = await c.res.clone().text();
         const responseBytes = Buffer.byteLength(bodyText, "utf8");
         const classBase = endpoint === "read" ? CLASS_BASE.read : CLASS_BASE.poll;
-        // The read lane meters against the ceiling IT declared (body override, else the
-        // configured default) — without it a failed read's `gasConsumed` cannot be told
-        // apart from the pre-3.3.0 whole-ceiling charge and is dropped to 0.
+        // The read lane meters against the ceiling IT published (body override, else the
+        // configured default, capped at the operator's figure) — without it a failed
+        // read's `gasConsumed` cannot be told apart from the pre-3.3.0 whole-ceiling
+        // charge and is dropped to 0.
         const gasUsed =
           endpoint === "read"
             // The ceiling comes from `routes/read.ts`, which resolved it (body
-            // override, uncapped, else config) and published it. Deriving it a
-            // second time here would mean two copies of one rule drifting apart;
-            // absent (any other route) it stays undefined, which the guard treats
-            // as an UNKNOWN ceiling and therefore meters a failure as 0.
-            ? gasFromLocalResponse(bodyText, c.get("declaredGasLimit"))
+            // override, else config) and published it CAPPED at the operator's own
+            // figure. Deriving it a second time here would mean two copies of one
+            // rule drifting apart — and would need a per-request disk read of the
+            // config, 220 of them on a simulate batch; absent (any other route) it
+            // stays undefined, which the guard treats as an UNKNOWN ceiling and
+            // therefore meters a failure as 0.
+            ? gasFromLocalResponse(bodyText, c.get("meteredGasCeiling"))
             : 0;
         const pondusVal = pondus({ classBase, gasUsed, responseBytes });
         // Fleet ledger — ALL served reads/polls, aggregate + per-consumer (the
