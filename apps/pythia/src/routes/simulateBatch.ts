@@ -91,7 +91,12 @@ interface CommandOutcome {
   result:
     | { index: number; servedSlotId: string; status: number; response: unknown }
     | { index: number; error: string; servedSlotId?: string; status?: number };
-  attribution?: { slotId: string; gasUsed: number; responseBytes: number; ok: boolean };
+  attribution?: {
+    slotId: string;
+    gasUsed: number;
+    responseBytes: number;
+    ok: boolean;
+  };
 }
 
 /** In-flight dials allowed at once when the caller names no figure. A single
@@ -154,7 +159,10 @@ function localSimulatePath(host: string, chainId: number): string {
  * round trip would invalidate every command. Keyless — Pythia signs nothing and
  * nothing here ever reaches `/send`.
  */
-export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void {
+export function registerSimulateBatch(
+  app: Hono,
+  deps: SimulateBatchDeps,
+): void {
   app.post(
     "/stoachain/simulate-batch",
     bodyLimit({
@@ -169,7 +177,10 @@ export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void 
 
       if (parsed === null || typeof parsed !== "object") {
         return c.json(
-          { code: PYTHIA_VALIDATION, error: "Request body must be a JSON object" },
+          {
+            code: PYTHIA_VALIDATION,
+            error: "Request body must be a JSON object",
+          },
           400,
         );
       }
@@ -245,16 +256,17 @@ export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void 
       // synchronous disk reads on the request path. Resolved AFTER validation, so a
       // 400/413 request never pays for it at all.
       // Validated, not just defaulted: `??` passes a NON-FINITE injected figure
-    // straight through, and `Math.min(declared, NaN)` is NaN, which the meter reads
-    // as an UNKNOWN ceiling, which meters 0 on BOTH branches (pyth/meter.ts). That
-    // is the safe direction, but it silently stops paying the operator for real
-    // work -- so one typo like `Number(process.env.X)` must never reach the
-    // meter. Validated here, not `??`-defaulted, because `??` passes NaN through.
-    const operatorCeiling = (typeof deps.readGasLimit === "number" &&
-      Number.isFinite(deps.readGasLimit) &&
-      deps.readGasLimit > 0
-        ? deps.readGasLimit
-        : loadConfigFromDisk().readGasLimit);
+      // straight through, and `Math.min(declared, NaN)` is NaN, which the meter reads
+      // as an UNKNOWN ceiling, which meters 0 on BOTH branches (pyth/meter.ts). That
+      // is the safe direction, but it silently stops paying the operator for real
+      // work -- so one typo like `Number(process.env.X)` must never reach the
+      // meter. Validated here, not `??`-defaulted, because `??` passes NaN through.
+      const operatorCeiling =
+        typeof deps.readGasLimit === "number" &&
+        Number.isFinite(deps.readGasLimit) &&
+        deps.readGasLimit > 0
+          ? deps.readGasLimit
+          : loadConfigFromDisk().readGasLimit;
       // What each command may be METERED for: its own declaration, CAPPED at the
       // operator's figure — `min(callerDeclared, operatorCeiling)`, the same rule
       // `routes/read.ts` publishes as `meteredGasCeiling`. The declaration alone is
@@ -338,7 +350,8 @@ export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void 
             );
             const raw = await response.text();
             // Truncate rather than buffer: see MAX_SIMULATE_RESPONSE_BYTES.
-            const oversized = Buffer.byteLength(raw, "utf8") > MAX_SIMULATE_RESPONSE_BYTES;
+            const oversized =
+              Buffer.byteLength(raw, "utf8") > MAX_SIMULATE_RESPONSE_BYTES;
             const text = oversized
               ? raw.slice(0, MAX_SIMULATE_RESPONSE_BYTES)
               : raw;
@@ -411,7 +424,12 @@ export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void 
               };
             }
             return {
-              result: { index, servedSlotId, status: response.status, response: decoded },
+              result: {
+                index,
+                servedSlotId,
+                status: response.status,
+                response: decoded,
+              },
               attribution,
             };
           } catch (err) {

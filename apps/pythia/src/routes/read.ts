@@ -83,7 +83,10 @@ export function registerRead(app: Hono, deps: ReadDeps = {}): void {
 
       if (parsed === null || typeof parsed !== "object") {
         return c.json(
-          { code: "pythia_validation", error: "Request body must be a JSON object" },
+          {
+            code: "pythia_validation",
+            error: "Request body must be a JSON object",
+          },
           400,
         );
       }
@@ -104,16 +107,17 @@ export function registerRead(app: Hono, deps: ReadDeps = {}): void {
         // both paths now — as the default budget, and as the cap on what any
         // request may be metered for.
         // Validated, not just defaulted: `??` passes a NON-FINITE injected figure
-    // straight through, and `Math.min(declared, NaN)` is NaN, which the meter reads
-    // as an UNKNOWN ceiling, which meters 0 on BOTH branches (pyth/meter.ts). That
-    // is the safe direction, but it silently stops paying the operator for real
-    // work -- so one typo like `Number(process.env.X)` must never reach the
-    // meter. Validated here, not `??`-defaulted, because `??` passes NaN through.
-    const operatorCeiling = (typeof deps.readGasLimit === "number" &&
-      Number.isFinite(deps.readGasLimit) &&
-      deps.readGasLimit > 0
-        ? deps.readGasLimit
-        : loadConfigFromDisk().readGasLimit);
+        // straight through, and `Math.min(declared, NaN)` is NaN, which the meter reads
+        // as an UNKNOWN ceiling, which meters 0 on BOTH branches (pyth/meter.ts). That
+        // is the safe direction, but it silently stops paying the operator for real
+        // work -- so one typo like `Number(process.env.X)` must never reach the
+        // meter. Validated here, not `??`-defaulted, because `??` passes NaN through.
+        const operatorCeiling =
+          typeof deps.readGasLimit === "number" &&
+          Number.isFinite(deps.readGasLimit) &&
+          deps.readGasLimit > 0
+            ? deps.readGasLimit
+            : loadConfigFromDisk().readGasLimit;
         // Effective budget: an explicit body override (validated) wins, else the
         // operator default. The node accepts any ceiling for empty-sender
         // reads, so the default is generous rather than the old 150k budget.

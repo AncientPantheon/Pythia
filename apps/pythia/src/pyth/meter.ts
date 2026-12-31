@@ -194,23 +194,6 @@ export function gasFromLocalResponse(bodyText: string, meterCeiling?: number): n
   }
 }
 
-/**
- * The `/local` gas ceiling the READ ROUTE declared for THIS request — the figure
- * {@link gasFromLocalResponse} needs to recognise the "node charged the whole limit"
- * signature on a failure.
- *
- * It mirrors `routes/read.ts`: a VALID body override wins, else the configured default,
- * and the published figure is CAPPED at the operator's own ceiling. A LOWER override must
- * still be honoured — metering a caller who declares 1,000,000 against the 100M default
- * would let a stale node's whole-ceiling figure through as an "honest" ~500-pondus burn,
- * the same farm one body field away — while a HIGHER one may raise only what we ask the
- * node for, never what we meter. An invalid override never reaches here: the route 400s it
- * before any node call, and the meter skips >=400.
- *
- * Request-body JSON is CACHED by Hono (the send branch already re-reads it after
- * `next()`), so this adds no I/O and no node request. Unreadable body → the default.
- */
-
 /** The reserved gasLimit of each caller-SIGNED cmd, one entry per cmd (0 for a
  * malformed cmd). Keyless — it only READS `meta.gasLimit` from the caller's own
  * command. Parallel to the cmds array, so it pairs positionally with the send

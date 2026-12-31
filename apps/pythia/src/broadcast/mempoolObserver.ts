@@ -177,17 +177,13 @@ export const MAX_KEYS_PER_POLL = 100;
  * is `500 / 100 = 5` requests per tick, the same shape as the filler's own
  * `MAX_MEMBER_QUERIES_PER_TICK = MAX_PLACEMENTS_PER_TICK / MAX_KEYS_PER_MEMBER_QUERY`.
  *
- * It is NOT imported from `batchFiller.ts`, which is where it is declared and where
- * it belongs, and that is a defect rather than a preference: `batchFiller.ts` already
- * imports {@link MAX_KEYS_PER_POLL} from this module and dereferences it at module
- * scope, so importing back creates an ESM cycle whose evaluation order throws
- * `ReferenceError: Cannot access 'MAX_KEYS_PER_POLL' before initialization` from
- * whichever of the two modules is reached first. The drift this invites is caught by
- * the test that asserts `MAX_KEYS_PER_TICK === MAX_PLACEMENTS_PER_TICK` — a test file
- * is a leaf and can import both safely. The real fix is to move the constant to the
- * leaf `batchStore.ts` (which already owns the physical constants it derives from)
- * and import it from there; that is a one-line change in a file this task may not
- * touch, and it is reported as a blocker.
+ * It is IMPORTED, not re-declared, from the leaf `batchStore.ts`. It cannot live in
+ * `batchFiller.ts`, where it is used most, because that module imports THIS one and
+ * dereferences it at MODULE SCOPE — so importing back is an ESM cycle that TDZ-throws
+ * at boot under native ESM while vitest's lazy-getter transform hides it entirely:
+ * green tests, dead container. Verified by importing the BUILT output in both orders
+ * under plain node, which is the only check that can see this class of bug. The
+ * equality below is therefore definitional now, not guarded by a test.
  *
  * ## Worst-case staleness, and why it is accepted
  *
@@ -368,8 +364,13 @@ export class MempoolObserver {
     //
     // Both the chunk loop and that budget run over the ROTATED WINDOW, never over
     // the whole key list: with the window capped at MAX_KEYS_PER_TICK the whole
-    // tick costs `2 x ceil(min(K, 500) / 100) = 10` requests at the very worst, at
-    // any backlog size. The status refresh below still walks EVERY unresolved key,
+    // tick costs at most `2 x ceil(min(K, 500) / 100) = 10` POSTs at any backlog
+    // size. POSTs, stated precisely: each `poll()` is one `pollConfirmations` call,
+    // and that may ALSO dial one `/cut` GET — but only when a key it carries is
+    // MINED and the node supplied neither `currentBlockHeight` nor
+    // `confirmationDepth`, i.e. the pre-3.3.0 fail-safe path. Against such a node
+    // the true ceiling is 10 POSTs plus up to 10 GETs; against a 3.3.0 node it is
+    // 5 POSTs and no GET at all. The status refresh below still walks EVERY unresolved key,
     // because that costs nothing a node can feel and is what keeps a key the
     // rotation has not reached visible, and ageing, in the operator views.
     const asked = this.pollWindow(keys, now);

@@ -95,15 +95,29 @@ tests. This holds the commitment made in the incident reply.
 
 ## Per-tick request budget (R3)
 
-With T targets and K unresolved keys, one observer tick today costs
-`ceil(K/100)` POSTs. After this work:
+AMENDED after review — the first version of this table was written before the
+caps existed and still had two terms growing with K. Re-derived from the shipped
+code, with T targets, K unresolved keys and C threshold convictions:
 
-    poll      ceil(K/100) POSTs        (unchanged; 413 may split further)
-    member    <= ceil(K/100) POSTs     (only keys the poll left unresolved)
-    status    T GETs                   (6 slots today)
+    OBSERVER tick (15s)
+      poll     ceil(min(K, 500) / 100) POSTs          = 5     (capped + rotated)
+      413 split  <= max(2, ceil(min(K,500)/100))      = 5     (shared tick budget)
+      /cut     <= one GET per poll call, and ONLY for a mined key whose node gave
+                 neither currentBlockHeight nor confirmationDepth (pre-3.3.0 path)
+    FILLER tick (15s)
+      status   T GETs                                 = 6     (0 when nothing queued)
+      member   <= floor(500/100)                      = 5     (0 when C = 0)
 
-`pollConfirmations` separately drops from 2 requests to 1. No budget scales
-faster than K, which is the backlog we are already polling.
+So against a 3.3.0 fleet an observer tick is 5 POSTs and NO cut; against a
+pre-3.3.0 node the worst case is 10 POSTs + 10 GETs. NOTHING ADDED SCALES WITH
+THE BACKLOG — that was the point, and it is the claim to re-check if anyone
+retunes a constant.
+
+Two honest notes. The 11 requests this adoption adds are dwarfed by the 500
+pre-existing `/send` POSTs a full filler tick already issues; nothing here
+addresses those. And `pollConfirmations` drops from 2 requests to 1 only when no
+key needs the cut — the first version of this doc claimed it "halves" the count
+unconditionally, which was false in the dominant case (see D2).
 
 ## Out of scope
 

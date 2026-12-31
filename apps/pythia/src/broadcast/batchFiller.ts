@@ -456,7 +456,14 @@ export class BatchFiller {
     const silent = new Set<string>();
 
     let budget = MAX_MEMBER_QUERIES_PER_TICK;
-    for (const group of groups.values()) {
+    // Labelled, so running out of budget leaves the LOOP and still runs the silent-tick
+    // reconciliation below. It used to `return spared` from the method, which skipped
+    // that bookkeeping entirely — so a silent target holding more convictions than the
+    // budget can ask about never had its run counter written, recomputed it as 0 + 1 = 1
+    // every tick, and was spared FOREVER. That is the permanent amnesty this bound exists
+    // to close, reappearing one regime up, in precisely the regime the bound is for: a
+    // cohort crossing the threshold together is thousands of legs, not five chunks.
+    budgeted: for (const group of groups.values()) {
       for (let i = 0; i < group.rows.length; i += MAX_KEYS_PER_MEMBER_QUERY) {
         // Out of budget: every remaining conviction keeps the threshold's verdict, which
         // is the behaviour this endpoint replaces rather than a new failure mode.
@@ -465,7 +472,7 @@ export class BatchFiller {
         // test on a running total is only sound while that total is an integer, which is
         // a property of two constants rather than of this loop. The sibling guard in
         // `mempoolObserver`'s split budget is `<= 0` for the same reason.
-        if (budget <= 0) return spared;
+        if (budget <= 0) break budgeted;
         budget -= 1;
         const chunk = group.rows.slice(i, i + MAX_KEYS_PER_MEMBER_QUERY);
         try {

@@ -1892,6 +1892,43 @@ describe("BatchFiller", () => {
     expect(callCount(batches.requeue)).toBe(1);
   });
 
+  it("charges the silent tick even when convictions EXCEED the per-tick query budget", async () => {
+    // The budget guard used to `return` out of the whole method, which skipped the
+    // bookkeeping that runs after the loop — so a silent target holding more than
+    // MAX_MEMBER_QUERIES_PER_TICK x 100 convictions never had its run counter written,
+    // recomputed it as 0 + 1 = 1 every tick, and was spared FOREVER. That is exactly the
+    // permanent amnesty the bound was added to close, one regime further up, and it is
+    // the regime the bound exists for: the docblock says a cohort crossing the threshold
+    // together can be thousands of legs.
+    const COUNT = MAX_MEMBER_QUERIES_PER_TICK * 100 + 1;
+    const subject = placedPilingUp(COUNT, 45 * 60_000, 0);
+    const batches = makeBatches([], subject.entries);
+    const mempoolMemberFn: MemberFn = vi.fn(async () => {
+      throw new Error("all sources failed");
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(subject.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    // Index 0 is in the FIRST chunk, so it is one of the legs the budget does reach and
+    // the amnesty does spare. (The overflow past the budget keeps the threshold's verdict
+    // and is requeued every tick, which is today's behaviour and not what this pins.)
+    await filler.tick();
+    await filler.tick();
+    expect(batches.requeue).not.toHaveBeenCalledWith("b1", 0);
+
+    // Third consecutive silence: the grace is spent and the threshold's verdict stands
+    // for the spared cohort too. Before the fix this never arrived, at any tick count.
+    await filler.tick();
+    expect(batches.requeue).toHaveBeenCalledWith("b1", 0);
+  });
+
   // ...and the transient blip the amnesty exists for must survive it. One failed query is
   // not evidence of anything: re-offering on it duplicates a healthy leg into a second
   // mempool, which at cohort scale is the re-offering signature that killed a node.
