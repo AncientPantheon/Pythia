@@ -36,7 +36,10 @@ describe("public response/input type contracts", () => {
     expectTypeOf<PollResult["finalityDepth"]>().toEqualTypeOf<number>();
     expectTypeOf<
       PollResult["results"][string]["status"]
-    >().toEqualTypeOf<"pending" | "final">();
+      // "expired" (chainweb TxExpired) is the third, caller-facing value: the key
+      // can never be mined, so a consumer must stop polling it. Narrowing this
+      // union back to two values reinstates the endless re-poll.
+    >().toEqualTypeOf<"pending" | "final" | "expired">();
     expectTypeOf<PollResult["results"][string]["depth"]>().toEqualTypeOf<number>();
   });
 

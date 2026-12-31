@@ -156,6 +156,33 @@ describe("POST /stoachain/read dirty read", () => {
     expect(cmd.meta.gasLimit).toBe(42_000_000);
   });
 
+  it("publishes the EFFECTIVE ceiling on the context, for both the override and the config default", async () => {
+    // The metering middleware must reject a failed read whose reported burn equals
+    // the ceiling that was actually DECLARED — that signature is how ~33,000
+    // Stoicism was over-minted. The ceiling is resolved HERE (body override wins,
+    // uncapped, else config), so it is published HERE rather than re-derived in
+    // the meter: two copies of this rule would drift silently, and the meter would
+    // then reject at a ceiling no command ever carried.
+    async function ceilingFor(body: unknown): Promise<number | undefined> {
+      let seen: number | undefined;
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        await next();
+        seen = c.get("declaredGasLimit");
+      });
+      registerRead(app, {
+        sources: { primary, fallback },
+        fetchImpl: vi.fn(async () => nodeOk({ ok: true })) as never,
+        readGasLimit: 42_000_000,
+      });
+      await post(app, body);
+      return seen;
+    }
+
+    expect(await ceilingFor({ code: "(f)" })).toBe(42_000_000);
+    expect(await ceilingFor({ code: "(f)", gasLimit: 7_500_000 })).toBe(7_500_000);
+  });
+
   it("honors a body gasLimit override over the config default", async () => {
     // A caller may pin a per-read budget; the body value wins over config so an
     // expensive read can raise (or lower) its own ceiling.

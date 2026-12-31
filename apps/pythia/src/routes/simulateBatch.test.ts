@@ -557,6 +557,38 @@ describe("POST /stoachain/simulate-batch — per-command slot attribution", () =
     ]);
   });
 
+  it("rejects a failed command's gasConsumed at ITS OWN declared gasLimit, command by command", async () => {
+    // The ceiling here is CALLER-chosen and lives inside each signed cmd, so it must be
+    // read PER COMMAND and paired positionally. The two commands below get the SAME
+    // `gasConsumed: 500` from the node and must be metered differently: 500 is an
+    // honest burn under a 40,001 ceiling, and the pre-3.3.0 "charged the whole limit"
+    // signature under a 500 ceiling. A constant, a swapped index or a dropped argument
+    // all fail this.
+    const cmdWithLimit = (gasLimit: number, nonce: string) =>
+      JSON.stringify({ nonce, meta: { gasLimit, chainId: "0", sender: "" } });
+    const roomy = cmdWithLimit(40001, "roomy");
+    const tight = cmdWithLimit(500, "tight");
+    const nodeBody = { gas: 40001, gasConsumed: 500, result: { status: "failure" } };
+    const fetchImpl = vi.fn(async () => nodeOk(nodeBody));
+
+    const harness = appWith(fetchImpl);
+    const res = await post(harness.app, { cmds: [envelope(roomy), envelope(tight)] });
+
+    expect(res.status).toBe(200);
+    expect(harness.slots()!.map((s) => s.gasUsed)).toEqual([500, 0]);
+  });
+
+  it("meters a SUCCESSFUL command that used its whole declared gasLimit", async () => {
+    // Failure-only rule: a success that spent its full budget is a real measurement.
+    const cmd = JSON.stringify({ nonce: "s", meta: { gasLimit: 500, chainId: "0", sender: "" } });
+    const fetchImpl = vi.fn(async () =>
+      nodeOk({ gas: 1, gasConsumed: 500, result: { status: "success" } }),
+    );
+    const harness = appWith(fetchImpl);
+    await post(harness.app, { cmds: [envelope(cmd)] });
+    expect(harness.slots()!.map((s) => s.gasUsed)).toEqual([500]);
+  });
+
   it("carries the node's HTTP status and a body snippet on an unparseable answer, and still attributes it", async () => {
     // The lane's own headline failure mode is a hash mismatch, which chainweb
     // answers as PLAIN TEXT `400 Validation failed: Hash Mismatch`. Collapsing

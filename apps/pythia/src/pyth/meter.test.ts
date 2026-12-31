@@ -11,7 +11,8 @@ import {
   reservedGasForCmds,
   type SimulatedSlot,
 } from "./meter.js";
-import { pondus, CLASS_BASE } from "./pondus.js";
+import { pondus, CLASS_BASE, round3 } from "./pondus.js";
+import { DEFAULT_READ_GAS_LIMIT } from "../config/index.js";
 
 const tmpDirs: string[] = [];
 function ledger(): PythLedger {
@@ -86,6 +87,120 @@ describe("gasFromLocalResponse", () => {
     const honestPondus = pondus({ classBase: CLASS_BASE.read, gasUsed: honestGas, responseBytes: 440 });
     expect(failedPondus).toBeLessThan(11);
     expect(failedPondus).toBeLessThan(honestPondus * 2);
+  });
+
+  // ── chainweb v3.3.0-stoa1: the real-burn field (design D3) ───────────────────────
+  // The node now reports the gas ACTUALLY BURNED in `gasConsumed`, on every result,
+  // success or failure. That is the figure we asked the node owner for after the
+  // over-mint, and it is what lets honest failed work be metered honestly again.
+  it("meters a FAILED result's REAL burn from gasConsumed, not 0 and not the ceiling", () => {
+    // THE HEADLINE. An abort that truly burned 5 gas must meter 5: the whole-gasLimit
+    // figure was the ~33,000 Stoicism over-mint, and today's blanket 0 silently
+    // confiscates honest failed work from the operator who performed it.
+    const failed = JSON.stringify({
+      gas: 100_000_000,
+      gasConsumed: 5,
+      result: {
+        status: "failure",
+        error: { message: "Module ouronet-ns.PYTHIA has no such member: URD_ListActiveDualLinks" },
+      },
+    });
+    // 100M is the ceiling Pythia declared for this read; 5 is far below it, so it is
+    // a plausible real burn rather than the "node charged the whole limit" signature.
+    expect(gasFromLocalResponse(failed, 100_000_000)).toBe(5);
+  });
+
+  it("prefers gasConsumed over the legacy gas field on a SUCCESSFUL result", () => {
+    // Both fields present and disagreeing is the normal v3.3.0 shape: `gas` keeps its
+    // old charged-vs-consumed meaning, `gasConsumed` is the burn. Reading `gas` here
+    // would over-meter every successful read by whatever the two differ by.
+    expect(
+      gasFromLocalResponse(JSON.stringify({ gas: 999, gasConsumed: 12, result: { status: "success", data: 1 } })),
+    ).toBe(12);
+  });
+
+  it("still returns 0 for a FAILED result with NO gasConsumed (un-upgraded node)", () => {
+    // THE FAIL-SAFE LOCK. A node that has not upgraded reports only the ceiling-shaped
+    // `gas`, so the success guard must still swallow it whole. If this ever goes green
+    // by reading `gas`, the 464x mint-farming vector is re-opened on every old node.
+    expect(gasFromLocalResponse(JSON.stringify({ gas: 100_000_000, result: { status: "failure" } }))).toBe(0);
+  });
+
+  it("still returns the legacy gas for a SUCCESSFUL result with no gasConsumed", () => {
+    // The old nodes' happy path must be bit-for-bit unchanged — most of the fleet's
+    // history is this shape, and a regression here silently re-scales every report.
+    expect(gasFromLocalResponse(ok(7))).toBe(7);
+  });
+
+  it("falls back to today's behaviour for a non-numeric / absurd gasConsumed", () => {
+    // Guarded exactly as tightly as `gas`: a string, a null, a negative or a
+    // JSON-expressible Infinity (1e999 parses to Infinity) is NOT evidence of work.
+    // Trusting any of them would either meter nonsense or — via a negative — let a
+    // caller push a slot's reported work DOWN, so each one must degrade to the
+    // success-guarded legacy read: 0 on a failure, `gas` on a success.
+    const failed = (gc: string) => `{"gas":100000000,"gasConsumed":${gc},"result":{"status":"failure"}}`;
+    const succeeded = (gc: string) => `{"gas":7,"gasConsumed":${gc},"result":{"status":"success","data":1}}`;
+    for (const rubbish of ['"5"', "null", "-1", "1e999", "true", '{"n":5}']) {
+      expect(gasFromLocalResponse(failed(rubbish))).toBe(0);
+      expect(gasFromLocalResponse(succeeded(rubbish))).toBe(7);
+    }
+    // NaN and Infinity cannot be written in JSON at all; such a body is unparseable
+    // and takes the catch — still 0, still no throw.
+    expect(gasFromLocalResponse('{"gasConsumed":NaN,"result":{"status":"failure"}}')).toBe(0);
+  });
+
+  // ── the declared-ceiling rejection on a FAILED result ────────────────────────────
+  // `gasConsumed == the declared gasLimit` on an abort IS the pre-3.3.0 bogus
+  // signature — "the node charged the whole ceiling for work it did not do" — and it
+  // is the exact shape of the ~33,000 Stoicism over-mint. We cannot tell it apart from
+  // an honest burn-the-whole-budget, so on a FAILURE it is refused.
+  const failedWith = (gasConsumed: number) =>
+    JSON.stringify({ gas: 100, gasConsumed, result: { status: "failure" } });
+
+  it("refuses a FAILED result whose gasConsumed EQUALS the declared gasLimit", () => {
+    // THE HEADLINE of the ceiling rule. Metering this is how the incident happened,
+    // just reported under a new field name.
+    expect(gasFromLocalResponse(failedWith(100), 100)).toBe(0);
+  });
+
+  it("meters a FAILED result whose gasConsumed is just BELOW the declared gasLimit", () => {
+    // Proves the rule is a REJECTION of one specific shape, not a blanket revert to
+    // "failures meter 0" — honest failed work is still paid.
+    expect(gasFromLocalResponse(failedWith(99), 100)).toBe(99);
+  });
+
+  it("refuses a FAILED result whose gasConsumed EXCEEDS the declared gasLimit", () => {
+    // Burning more than the ceiling is impossible, so the figure is not a burn.
+    expect(gasFromLocalResponse(failedWith(101), 100)).toBe(0);
+  });
+
+  it.each([
+    ["undefined (no limit passed)", undefined],
+    ["0 (gasLimitsForCmds' malformed-cmd value)", 0],
+    ["NaN", Number.NaN],
+    ["negative", -1],
+    ["Infinity", Number.POSITIVE_INFINITY],
+  ])("returns 0 on a FAILED result when the declared gasLimit is unknown — %s", (_label, limit) => {
+    // An unknown ceiling must never mean "trust the node": with nothing to compare
+    // against, the bogus signature is undetectable, so the failure path stays at
+    // today's 0. `gasLimitsForCmds` returns 0 for a malformed cmd, which is why 0 is
+    // explicitly an unknown ceiling and not a ceiling of zero.
+    expect(gasFromLocalResponse(failedWith(5), limit)).toBe(0);
+  });
+
+  it("still meters a SUCCESSFUL result whose gasConsumed equals the declared gasLimit", () => {
+    // The ceiling rejection must NOT leak into the success path: a call that
+    // legitimately used its whole budget and SUCCEEDED is a real measurement, and
+    // success metering is not being changed.
+    const body = JSON.stringify({ gas: 1, gasConsumed: 100, result: { status: "success", data: 1 } });
+    expect(gasFromLocalResponse(body, 100)).toBe(100);
+  });
+
+  it("returns 0 without throwing for a non-JSON body carrying no fields at all", () => {
+    // The transport can hand us an HTML error page or a truncated stream; metering is
+    // best-effort and must never turn a served read into a 500.
+    expect(() => gasFromLocalResponse("<html>502 Bad Gateway</html>")).not.toThrow();
+    expect(gasFromLocalResponse("<html>502 Bad Gateway</html>")).toBe(0);
   });
 });
 
@@ -361,6 +476,116 @@ describe("pythMeterMiddleware", () => {
     app.get("/healthz", (c) => c.json({ ok: true }));
     await app.request("/healthz", { headers: { "x-pythia-key": "K" } });
     expect(l.total().petitions).toBe(0);
+  });
+});
+
+/** The ceiling rule is only as good as the ceiling the READ LANE hands it, so these
+ * assert at the CALL SITE: a refactor that drops the argument, or passes a constant
+ * instead of the ceiling this request actually declared, fails here rather than
+ * silently re-opening the over-mint. See design `docs/work/chainweb-330-adoption`. */
+describe("pythMeterMiddleware — the read lane declares the ceiling it metered against", () => {
+  /** A read app whose node answer is `body`, standing in for `routes/read.ts`:
+   * the ROUTE resolves the effective ceiling (body override, uncapped, else
+   * config) and publishes it as `declaredGasLimit`, and the meter judges against
+   * whatever it published. The two responsibilities are tested where they live —
+   * that the real route publishes the RIGHT figure is pinned by
+   * `routes/read.test.ts`; that the meter honours the published figure is pinned
+   * here. `declared` absent models a route that publishes nothing. */
+  function readApp(l: PythLedger, body: object, declared: number | null = DEFAULT_READ_GAS_LIMIT) {
+    const app = new Hono();
+    app.use("*", pythMeterMiddleware(l, resolve, undefined, undefined));
+    app.post("/stoachain/read", (c) => {
+      // `null` means the route published nothing. It must be an explicit sentinel:
+      // passing `undefined` would trigger the JS default parameter above and
+      // silently test the 100M ceiling instead of the absent one.
+      if (declared !== null) c.set("declaredGasLimit", declared);
+      return c.json(body);
+    });
+    return app;
+  }
+  /** The pondus that answer must weigh for a given metered gas figure, on the
+   * ledger's own <=3dp scale (`round3`, the same helper the ledger applies). */
+  const readPondus = (body: object, gasUsed: number) =>
+    round3(
+      pondus({
+        classBase: CLASS_BASE.read,
+        gasUsed,
+        responseBytes: Buffer.byteLength(JSON.stringify(body), "utf8"),
+      }),
+    );
+  const read = (app: Hono, reqBody = "{}") =>
+    app.request("/stoachain/read", {
+      method: "POST",
+      headers: { "x-pythia-key": "K", "content-type": "application/json" },
+      body: reqBody,
+    });
+
+  it("refuses a failed read whose gasConsumed equals the DEFAULT declared ceiling", async () => {
+    // The incident shape, reported under the new field name: 100M declared, 100M
+    // "consumed" on an abort. If the lane passed no ceiling this would still be 0, so
+    // it is paired with the next test, which only passes when a real ceiling arrives.
+    const body = { gas: DEFAULT_READ_GAS_LIMIT, gasConsumed: DEFAULT_READ_GAS_LIMIT, result: { status: "failure" } };
+    const l = ledger();
+    await read(readApp(l, body));
+    expect(l.total().pondus).toBe(readPondus(body, 0));
+    expect(l.total().pondus).toBeLessThan(11); // no 5,010-pondus gas term
+  });
+
+  it("meters a failed read's honest small burn against that same ceiling", async () => {
+    // THE ARGUMENT-IS-ACTUALLY-PASSED TEST: with no ceiling reaching the guard this is
+    // 0 and the assertion fails, so dropping the parameter cannot pass review.
+    const body = { gas: DEFAULT_READ_GAS_LIMIT, gasConsumed: 5, result: { status: "failure" } };
+    const l = ledger();
+    await read(readApp(l, body));
+    expect(l.total().pondus).toBe(readPondus(body, 5));
+  });
+
+  it("judges against the ceiling the ROUTE published, not the 100M constant", async () => {
+    // An operator who lowered config.readGasLimit — or a caller who declared its own
+    // ceiling — must get the rejection at THAT figure. The meter never re-derives it.
+    const atCeiling = { gas: 50, gasConsumed: 50, result: { status: "failure" } };
+    const below = { gas: 50, gasConsumed: 49, result: { status: "failure" } };
+    const l1 = ledger();
+    await read(readApp(l1, atCeiling, 50));
+    expect(l1.total().pondus).toBe(readPondus(atCeiling, 0));
+    const l2 = ledger();
+    await read(readApp(l2, below, 50));
+    expect(l2.total().pondus).toBe(readPondus(below, 49));
+  });
+
+  it("closes the per-request-override farm: a CALLER-declared ceiling is judged at the caller's own figure", async () => {
+    // `routes/read.ts` lets the request body override the ceiling, UNCAPPED, and
+    // publishes whatever it used. Judging against the config default instead would
+    // mean a caller who declares 1,000,000 and a stale node that charges all of it
+    // books ~500 pondus per failed read — the same farm, one body field away. The
+    // ROUTE publishing the right figure is pinned in routes/read.test.ts; this pins
+    // that the meter rejects at the published one.
+    const atCeiling = { gas: 100, gasConsumed: 100, result: { status: "failure" } };
+    const below = { gas: 100, gasConsumed: 99, result: { status: "failure" } };
+    const l1 = ledger();
+    await read(readApp(l1, atCeiling, 100));
+    expect(l1.total().pondus).toBe(readPondus(atCeiling, 0));
+    const l2 = ledger();
+    await read(readApp(l2, below, 100));
+    expect(l2.total().pondus).toBe(readPondus(below, 99));
+  });
+
+  it("meters a failure as 0 when the route published NO ceiling at all", async () => {
+    // An unknown ceiling must never be read as "trust the node". Any route that does
+    // not declare what it asked for gets today's conservative behaviour, so a new or
+    // refactored read path cannot silently re-open the vector by omission.
+    const body = { gas: 5, gasConsumed: 5, result: { status: "failure" } };
+    const l = ledger();
+    await read(readApp(l, body, null));
+    expect(l.total().pondus).toBe(readPondus(body, 0));
+  });
+
+  it("still meters a SUCCESSFUL read that used its whole declared budget", async () => {
+    // The ceiling rejection is failure-only; success metering does not change.
+    const body = { gas: 1, gasConsumed: 50, result: { status: "success", data: 1 } };
+    const l = ledger();
+    await read(readApp(l, body, 50));
+    expect(l.total().pondus).toBe(readPondus(body, 50));
   });
 });
 

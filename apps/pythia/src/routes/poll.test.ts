@@ -160,6 +160,41 @@ describe("POST /stoachain/poll tx status", () => {
     ]);
   });
 
+  it("passes the 'expired' status through to the HTTP caller", async () => {
+    // The third status is CALLER-FACING (design R4): khronoton and the hub decide
+    // whether to keep waiting from this field. If the route ever normalised an
+    // unknown status, or the read stopped emitting it, the dead key would read as
+    // pending over the wire and the caller would wait forever — so the contract is
+    // asserted at the HTTP boundary, not only inside the read.
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.endsWith("/cut")) return cut(0, 500);
+      return new Response(
+        JSON.stringify({
+          [KEY_A]: {
+            reqKey: KEY_A,
+            result: {
+              status: "failure",
+              error: {
+                type: "TxExpired",
+                message:
+                  "Transaction time-to-live has elapsed; it can no longer be mined",
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const res = await post(appWith(fetchImpl as never), { requestKeys: [KEY_A] });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      results: Record<string, { status: string; depth: number }>;
+    };
+    expect(body.results[KEY_A]).toEqual({ status: "expired", depth: 0 });
+  });
+
   it("maps a poll upstream 4xx to a client 400 (upstream envelope)", async () => {
     // A malformed request key makes the node answer 400 plain-text; the route
     // surfaces it as an upstream-rejected 400, never a raw 500.

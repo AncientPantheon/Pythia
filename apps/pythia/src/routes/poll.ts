@@ -33,10 +33,17 @@ function resolveFinalityDepth(deps: PollRouteDeps): number {
  * Register `POST /stoachain/poll` — tx-status polling. Body:
  * `{ chainId?=0, requestKeys }`. Validates the chainId (0-9, default 0 → 400)
  * and a non-empty `requestKeys` array (→ 400 pythia_validation) BEFORE any
- * network attempt, then resolves each key's confirmation status over the poll +
- * cut reads and returns
+ * network attempt, then resolves each key's confirmation status over the poll read
+ * (plus the `/cut` read only when the node does not report the tip itself) and
+ * returns
  * `{ chainId, finalityDepth, results: { <requestKey>: {status,depth,blockHeight?} } }`.
  * A poll upstream 4xx → 400; pool exhaustion → 502.
+ *
+ * `status` is a THREE-value union — `pending | final | expired` — since chainweb
+ * v3.3.0-stoa1 (design D1/R4). `expired` means the tx's TTL elapsed while it was in
+ * no block, so the caller must STOP polling the key instead of waiting it out. The
+ * route passes the read's result through verbatim; it must never collapse an
+ * unfamiliar status into `pending`, which is what keeps dead keys in a re-poll loop.
  */
 export function registerPoll(app: Hono, deps: PollRouteDeps = {}): void {
   app.post(

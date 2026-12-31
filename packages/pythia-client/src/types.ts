@@ -129,9 +129,18 @@ export interface PollInput {
   requestKeys: string[];
 }
 
-/** Per-request-key confirmation status. `blockHeight` is present once mined. */
+/**
+ * Per-request-key confirmation status. `blockHeight` is present once mined.
+ *
+ * `"expired"` (chainweb v3.3.0-stoa1 `TxExpired`) is a THIRD status, mirrored here
+ * because it is what the gateway really emits. It means the tx's time-to-live
+ * elapsed while it was in NO block, so it can never be mined: a consumer must STOP
+ * WAITING on the key rather than re-poll it. Treating an unknown status as pending
+ * — or narrowing this union back to two values — reinstates the endless re-poll
+ * the status exists to end.
+ */
 export interface PollKeyResult {
-  status: "pending" | "final";
+  status: "pending" | "final" | "expired";
   depth: number;
   blockHeight?: number;
 }

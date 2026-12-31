@@ -21,6 +21,13 @@ import {
 declare module "hono" {
   interface ContextVariableMap {
     servedSlotId: string;
+    /** The EFFECTIVE gas ceiling this read declared to the node — the body's
+     * uncapped override when present, else the config default. Published for
+     * `pythMeterMiddleware`, which rejects a failed read whose reported
+     * `gasConsumed` equals the ceiling that was declared. Resolved in exactly one
+     * place, here, so the meter can never judge against a figure no command
+     * carried. */
+    declaredGasLimit: number;
   }
 }
 
@@ -97,6 +104,13 @@ export function registerRead(app: Hono, deps: ReadDeps = {}): void {
         } else {
           gasLimit = deps.readGasLimit ?? loadConfigFromDisk().readGasLimit;
         }
+        // Publish the EFFECTIVE ceiling for the metering middleware. It rejects a
+        // failed read whose reported burn equals the ceiling that was declared —
+        // the signature that over-minted ~33,000 Stoicism — so it needs the figure
+        // this command actually carries, not a re-derivation. Resolved once, here,
+        // because a second copy of the override-vs-config rule would drift and the
+        // meter would then judge against a ceiling no command ever used.
+        c.set("declaredGasLimit", gasLimit);
       } catch (err) {
         return respondRelayError(c, err);
       }

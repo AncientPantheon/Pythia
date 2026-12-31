@@ -1,0 +1,93 @@
+# Adopting Chainweb v3.3.0-stoa1
+
+Source: StoaChain owner's announcement, 2026-12-31. Live on the whole fleet NOW;
+the API changes do not wait for the fork at block 877,800.
+
+## The governing rule
+
+**No change may increase the number of requests a node sees, and every new field
+or endpoint must be FAIL-SAFE.** If a field is absent or an endpoint errors, we
+fall back to today's behaviour. We have already OOM-killed one node this week; a
+capability adoption that adds load, or that hard-depends on a shape we have never
+observed, is not acceptable.
+
+Corollary: **we do not probe the live fleet to discover shapes.** Everything is
+implemented tolerantly against the documented shapes and verified with unit
+tests. This holds the commitment made in the incident reply.
+
+## What changed, and what we do about it
+
+| # | Node change | Our response | Traffic effect |
+|---|---|---|---|
+| 1 | `POST mempool/member` | replaces the presumed-lost GUESS | neutral (replaces guessing, not polling) |
+| 2 | `GET mempool/status` | replaces blind `NODE_MEMPOOL_CAPACITY` | +1 GET per target per tick, fail-safe |
+| 3 | `/local` `gasConsumed` | meter the REAL burn, not 0-or-ceiling | none |
+| 4 | `confirmationDepth`, `currentBlockHeight`, `TxExpired` | drop the `/cut` read; stop waiting on expired | **halves** `pollConfirmations` |
+| 5 | `/poll` 413 `poll outputs too large` | halve the chunk; never retry same size | prevents a permanent 413 loop |
+| 6 | `/send` 400 not 500 | classify deterministic vs transient | fewer pointless retries |
+| 9 | error texts reworded | stop depending on one exact substring | prevents silent regression |
+
+## Risk register (what could brick a node)
+
+1. **R1 — the reworded-string regression.** `submitToTarget.ts` detects "already
+   on chain" by one exact substring. Item 9 says texts were reworded. If that
+   string moved, v3.5.2's second fix is INERT and we resume re-offering mined
+   transactions forever — the exact behaviour the operator complained about,
+   with nothing in our logs saying so. Highest priority.
+2. **R2 — a permanent 413 loop.** The observer retries a failed chunk at the SAME
+   size next tick. A chunk over the 16 MiB output cap is a deterministic failure
+   retried forever: the incident's bug class, reintroduced by their item 5.
+3. **R3 — new endpoints become new load.** `mempool/member` and `mempool/status`
+   must be bounded per tick and must never be called in a loop that can grow with
+   backlog size. Budgeted explicitly below.
+4. **R4 — a third poll status is caller-facing.** Adding `"expired"` changes
+   Pythia's own `/poll` contract for khronoton and the hub. Needs a changelog
+   line and a handoff note, not a silent ship.
+
+## Decisions
+
+- **D1 — `status: "expired"` is a THIRD value**, not a flag on `pending`. The
+  entire point is that callers stop waiting; anything that still reads as
+  `pending` perpetuates the wait. Breaking-ish, so it is announced (R4).
+- **D2 — drop the `/cut` read only when `metaData.currentBlockHeight` is present.**
+  Absent (older node, unexpected shape) => fall back to the cut read exactly as
+  today. Request count is therefore <= today's in every case.
+- **D3 — prefer `gasConsumed` over `gas` wherever gas is read**, including on
+  FAILED results. This is what closes the 464x mint-farming vector honestly: a
+  failed call that truly burned 5 gas meters 5, instead of either the whole
+  gasLimit (the ~33,000 Stoicism over-mint) or today's 0. When `gasConsumed` is
+  absent, today's success-guarded behaviour is unchanged.
+- **D4 — `mempool/member` REPLACES the presumed-lost heuristic, it does not
+  supplement it.** We only ask about keys we would otherwise have guessed about,
+  chunked exactly as the poll is, once per tick. `badlisted` is terminal (stop
+  re-offering); `unknown` falls back to the existing derived threshold, because
+  `unknown` explicitly includes "already in a block" and "no room".
+- **D5 — `mempool/status` is advisory.** On any error or unexpected shape, the
+  existing `NODE_MEMPOOL_CAPACITY` constant is used. Headroom must never become
+  a hard dependency on a reachable node.
+- **D6 — never match on a single error string again.** Where a string match is
+  unavoidable, it is one of a documented set, it is paired with the HTTP status,
+  and the fallback is a STRUCTURAL check (ask the node what happened) rather
+  than a blind retry.
+
+## Per-tick request budget (R3)
+
+With T targets and K unresolved keys, one observer tick today costs
+`ceil(K/100)` POSTs. After this work:
+
+    poll      ceil(K/100) POSTs        (unchanged; 413 may split further)
+    member    <= ceil(K/100) POSTs     (only keys the poll left unresolved)
+    status    T GETs                   (6 slots today)
+
+`pollConfirmations` separately drops from 2 requests to 1. No budget scales
+faster than K, which is the backlog we are already polling.
+
+## Out of scope
+
+- `/local/batch` and `?height=` — promised for 3.3.0 in the earlier note but NOT
+  in this announcement. Blocked on confirmation that they shipped.
+- `gasPrice: 1e-8` exponent notation (`localCommand.ts:54`) — blocked on whether
+  the fix is accepted by TODAY's nodes, and whether exponent form is actually
+  refused at the fork. Shipping early breaks reads now; shipping late breaks
+  them at 877,800.
+- SPV (item 8) — Pythia does not call `/spv`, `/spv2` or `/spv/eth`.

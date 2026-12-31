@@ -8,7 +8,7 @@ import {
   type RelayDeps,
 } from "./relay.js";
 import { PYTHIA_VALIDATION } from "./errorEnvelope.js";
-import { gasFromLocalResponse } from "../pyth/meter.js";
+import { gasFromLocalResponse, gasLimitsForCmds } from "../pyth/meter.js";
 
 // One attribution entry per SERVED command, stashed for the meter: a 220-command
 // batch books 220 usages across slots, which the single-valued `servedSlotId`
@@ -225,6 +225,12 @@ export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void 
       }
 
       const envelopes = parsed.cmds as SimulateEnvelope[];
+      // Each command's own declared `meta.gasLimit`, PARALLEL to `envelopes` (0 for a
+      // cmd whose JSON carries none). `gasFromLocalResponse` needs it to recognise a
+      // FAILED result that reports the whole ceiling as consumed — the pre-3.3.0
+      // over-mint signature — which here is caller-chosen and therefore per command.
+      // Computed ONCE, outside the fan-out: it is pure parsing, not per-dial work.
+      const declaredGasLimits = gasLimitsForCmds(envelopes);
       // Availability probe. Its pair is not wasted: the first command spends it,
       // so the fleet still sees exactly ONE pick per command.
       const probe = resolveReadPair(deps);
@@ -309,13 +315,20 @@ export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void 
               //
               // This lane is strictly more exposed than the single read it
               // mirrors, which is why the guard is not optional here:
-              // `meta.gasLimit` lives INSIDE the caller's `cmd`, which is
-              // forwarded byte-for-byte and never inspected, so the ceiling is
-              // CALLER-chosen; the lane is gated, so all of its traffic is
+              // `meta.gasLimit` lives INSIDE the caller's `cmd`, so the ceiling
+              // is CALLER-chosen; the lane is gated, so all of its traffic is
               // KEYED, i.e. the minting path; and one request carries up to
               // MAX_SIMULATE_CMDS of them. It is also hit by HONEST traffic —
               // a chain-refused simulation is expected, useful output here.
-              gasUsed: gasFromLocalResponse(text),
+              // The cmd STRING is still forwarded byte-for-byte; its declared
+              // gasLimit is only READ (never rewritten) to supply the ceiling
+              // the guard compares a failed result against.
+              // The ceiling is read from THIS command (positionally paired), never a
+              // constant: 500 gas burned under a 40,001 ceiling is honest work, while
+              // 500 under a 500 ceiling is the "charged the whole limit" signature.
+              // A cmd with no parseable gasLimit yields 0 = ceiling UNKNOWN, and an
+              // unknown ceiling meters a failure at 0 rather than trusting the node.
+              gasUsed: gasFromLocalResponse(text, declaredGasLimits[index] ?? 0),
               responseBytes: Buffer.byteLength(text, "utf8"),
               // `SlotUsageRow.ok` is the COUNT OF SUCCESSFUL READS reported to
               // the hub. Booking a node 500 as ok flattens the one signal that
