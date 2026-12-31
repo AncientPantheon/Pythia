@@ -14,6 +14,7 @@ import {
   NODE_MEMPOOL_CAPACITY,
   type BatchFillerOptions,
 } from "./batchFiller.js";
+import { MAX_KEYS_PER_POLL } from "./mempoolObserver.js";
 import type { MempoolMembership } from "../chainweb/mempool.js";
 import type { BatchStore, BatchItem } from "./batchStore.js";
 import { withBroadcastTransaction } from "./db.js";
@@ -1900,7 +1901,10 @@ describe("BatchFiller", () => {
     // permanent amnesty the bound was added to close, one regime further up, and it is
     // the regime the bound exists for: the docblock says a cohort crossing the threshold
     // together can be thousands of legs.
-    const COUNT = MAX_MEMBER_QUERIES_PER_TICK * 100 + 1;
+    // Derived, not hardcoded: with a literal 100 here, re-deriving the operator's chunk
+    // figure (MAX_KEYS_PER_POLL) would make this test stop producing more chunks than
+    // the budget allows -- it would go green against the OLD code too and pin nothing.
+    const COUNT = MAX_MEMBER_QUERIES_PER_TICK * MAX_KEYS_PER_POLL + 1;
     const subject = placedPilingUp(COUNT, 45 * 60_000, 0);
     const batches = makeBatches([], subject.entries);
     const mempoolMemberFn: MemberFn = vi.fn(async () => {
@@ -1920,6 +1924,8 @@ describe("BatchFiller", () => {
     // the amnesty does spare. (The overflow past the budget keeps the threshold's verdict
     // and is requeued every tick, which is today's behaviour and not what this pins.)
     await filler.tick();
+    // The break must actually have fired, or this test is not in the >budget regime at all.
+    expect(callCount(mempoolMemberFn)).toBe(MAX_MEMBER_QUERIES_PER_TICK);
     await filler.tick();
     expect(batches.requeue).not.toHaveBeenCalledWith("b1", 0);
 
@@ -1927,6 +1933,44 @@ describe("BatchFiller", () => {
     // for the spared cohort too. Before the fix this never arrived, at any tick count.
     await filler.tick();
     expect(batches.requeue).toHaveBeenCalledWith("b1", 0);
+  });
+
+  it("charges the silent tick when a target ANSWERS one chunk and goes silent on another", async () => {
+    // The amnesty was keyed on "this target answered at all", so a target that answered
+    // chunk 1 and timed out on chunk 2 had its run counter DELETED every tick — the
+    // thrown chunk's legs were spared forever, which is the permanent amnesty one axis
+    // over from the one the labelled break closed. A node under memory pressure answering
+    // some requests and timing out others is exactly the shape this was written for.
+    const COUNT = MAX_KEYS_PER_POLL * 2;
+    const subject = placedPilingUp(COUNT, 45 * 60_000, 0);
+    const batches = makeBatches([], subject.entries);
+    let call = 0;
+    const mempoolMemberFn: MemberFn = vi.fn(async (keys: string[]) => {
+      // First chunk answers (and spares its legs legitimately); second chunk times out.
+      if (call++ % 2 === 0) return new Map(keys.map((k) => [k, "pending" as const]));
+      throw new Error("timed out");
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(subject.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    // A leg in the SILENT chunk. Grace covers it for two ticks...
+    const silentLeg = COUNT - 1;
+    await filler.tick();
+    await filler.tick();
+    expect(batches.requeue).not.toHaveBeenCalledWith("b1", silentLeg);
+
+    // ...and then the run reaches its bound, even though the target answered every tick.
+    await filler.tick();
+    expect(batches.requeue).toHaveBeenCalledWith("b1", silentLeg);
+    // The ANSWERED chunk's legs are still spared: the node said it is holding them.
+    expect(batches.requeue).not.toHaveBeenCalledWith("b1", 0);
   });
 
   // ...and the transient blip the amnesty exists for must survive it. One failed query is

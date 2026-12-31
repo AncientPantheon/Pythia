@@ -499,15 +499,28 @@ export class BatchFiller {
       }
     }
 
+    // A tick in which this target went silent AT ALL is a silent tick for it, even if
+    // other chunks of the same target answered. Keying the charge on "answered at all"
+    // instead meant a target that answered chunk 1 and timed out on chunk 2 was skipped
+    // here AND cleared below, every tick -- so the thrown chunk's legs were spared
+    // forever and lost silently, the same permanent amnesty MEMBER_QUERY_SILENT_TICKS
+    // exists to bound, one axis over. A node under memory pressure answers some requests
+    // and times out others; that is the shape this was written for, not an exotic case.
+    //
+    // It also makes the catch's own arithmetic true: it spares against `stored + 1`,
+    // which is only what this tick WILL be charged if the charge is unconditional.
     for (const targetId of silent) {
-      if (answered.has(targetId)) continue;
       this.memberQuerySilentTicks.set(
         targetId,
         (this.memberQuerySilentTicks.get(targetId) ?? 0) + 1,
       );
     }
-    // Consecutive, so an answer wipes the run rather than pausing it.
-    for (const targetId of answered) this.memberQuerySilentTicks.delete(targetId);
+    // Consecutive, so a CLEAN tick -- answered with no silence anywhere -- wipes the run
+    // rather than pausing it. A tick with any silence cannot be clean by definition.
+    for (const targetId of answered) {
+      if (silent.has(targetId)) continue;
+      this.memberQuerySilentTicks.delete(targetId);
+    }
 
     return spared;
   }
