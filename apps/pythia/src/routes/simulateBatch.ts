@@ -246,9 +246,10 @@ export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void 
       // 400/413 request never pays for it at all.
       // Validated, not just defaulted: `??` passes a NON-FINITE injected figure
     // straight through, and `Math.min(declared, NaN)` is NaN, which the meter reads
-    // as an UNKNOWN ceiling. On the failure branch that is safe (0), but on the
-    // SUCCESS branch an unknown ceiling is not clamped at all -- so one operator
-    // typo like `Number(process.env.X)` would silently unbound this lane.
+    // as an UNKNOWN ceiling, which meters 0 on BOTH branches (pyth/meter.ts). That
+    // is the safe direction, but it silently stops paying the operator for real
+    // work -- so one typo like `Number(process.env.X)` must never reach the
+    // meter. Validated here, not `??`-defaulted, because `??` passes NaN through.
     const operatorCeiling = (typeof deps.readGasLimit === "number" &&
       Number.isFinite(deps.readGasLimit) &&
       deps.readGasLimit > 0

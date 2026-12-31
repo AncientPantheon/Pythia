@@ -12,7 +12,7 @@ import { MAX_RELAY_BODY_BYTES } from "./relay.js";
 // The weight the meter actually books off this route's attribution — imported so the
 // ceiling tests below can state the pondus arithmetic instead of asserting a bare gas number.
 import { pondus, CLASS_BASE } from "../pyth/pondus.js";
-import type { SourceConfig } from "../config/index.js";
+import { DEFAULT_READ_GAS_LIMIT, type SourceConfig } from "../config/index.js";
 
 const primary: SourceConfig = {
   id: "stoachain-primary",
@@ -525,19 +525,31 @@ describe("POST /stoachain/simulate-batch — per-command slot attribution", () =
     // A 220-command batch must book 220 usages across slots; a single
     // `servedSlotId` cannot express that, and the fleet's earnings go wrong by
     // a factor of N if this is a per-REQUEST figure.
+    // Each cmd declares a real `meta.gasLimit`, because `gasLimitsForCmds` is what
+    // supplies THIS lane's metering ceiling — a cmd carrying none is an UNKNOWN ceiling
+    // and meters 0, a state production never produces (every signed cmd carries a
+    // gasLimit, and the operator's figure is injected below rather than read off disk).
+    // The declaration is DEFAULT_READ_GAS_LIMIT, far above the 47,679 the node reports,
+    // so the ceiling can never bind: this test is about ONE ENTRY PER SERVED COMMAND
+    // with that node's own gas and bytes, not about the bound.
+    const declaring = (nonce: string) =>
+      JSON.stringify({ nonce, meta: { gasLimit: DEFAULT_READ_GAS_LIMIT, chainId: "0", sender: "" } });
+    const served = declaring("0");
+    const unreachable = declaring("1");
+    const failedCmd = declaring("2");
     const bodies: Record<string, unknown> = {
-      "0": { gas: 47679, result: { status: "success" } },
-      "2": { gas: 1234, result: { status: "failure" } },
+      [served]: { gas: 47679, result: { status: "success" } },
+      [failedCmd]: { gas: 1234, result: { status: "failure" } },
     };
     const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
       const sent = JSON.parse(init!.body as string) as { cmd: string };
-      if (sent.cmd === "1") throw new TypeError("fetch failed");
+      if (sent.cmd === unreachable) throw new TypeError("fetch failed");
       return nodeOk(bodies[sent.cmd]!);
     });
 
-    const harness = appWith(fetchImpl);
+    const harness = appWith(fetchImpl, { readGasLimit: DEFAULT_READ_GAS_LIMIT });
     const res = await post(harness.app, {
-      cmds: [envelope("0"), envelope("1"), envelope("2")],
+      cmds: [envelope(served), envelope(unreachable), envelope(failedCmd)],
     });
 
     expect(res.status).toBe(200);
@@ -546,7 +558,7 @@ describe("POST /stoachain/simulate-batch — per-command slot attribution", () =
       {
         slotId: "stoachain-primary",
         gasUsed: 47679,
-        responseBytes: Buffer.byteLength(JSON.stringify(bodies["0"]), "utf8"),
+        responseBytes: Buffer.byteLength(JSON.stringify(bodies[served]), "utf8"),
         ok: true,
       },
       {
@@ -554,7 +566,7 @@ describe("POST /stoachain/simulate-batch — per-command slot attribution", () =
         // FAILED Pact result -> 0, never the reported figure. See the dedicated
         // test below: a failed /local reports the whole gas CEILING as consumed.
         gasUsed: 0,
-        responseBytes: Buffer.byteLength(JSON.stringify(bodies["2"]), "utf8"),
+        responseBytes: Buffer.byteLength(JSON.stringify(bodies[failedCmd]), "utf8"),
         ok: true,
       },
     ]);
@@ -696,18 +708,32 @@ describe("POST /stoachain/simulate-batch — per-command slot attribution", () =
     // CALLER-chosen (the node accepts 100,000,000 on a /local) — and one gated
     // request carries up to MAX_SIMULATE_CMDS of them.
     const CEILING = 100_000_000;
+    // The caller DECLARES that ceiling inside its own signed cmd — which is exactly the
+    // point above, made literal: `gasLimitsForCmds` reads `meta.gasLimit` out of the
+    // forwarded cmd and that figure (capped at the operator's, injected below) is the
+    // only bound this lane has. The success at 47,679 sits far below it, so the three
+    // assertions stay about the FAILED-vs-SUCCESS verdict, not about any clamp.
+    const declaring = (nonce: string) =>
+      JSON.stringify({ nonce, meta: { gasLimit: CEILING, chainId: "0", sender: "" } });
+    const failedCmd = declaring("0");
+    const abortedCmd = declaring("1");
+    const okCmd = declaring("2");
     const failed = { gas: CEILING, result: { status: "failure" } };
     const aborted = { gas: CEILING, result: { status: "abort" } };
     const ok = { gas: 47_679, result: { status: "success" } };
-    const bodies: Record<string, unknown> = { "0": failed, "1": aborted, "2": ok };
+    const bodies: Record<string, unknown> = {
+      [failedCmd]: failed,
+      [abortedCmd]: aborted,
+      [okCmd]: ok,
+    };
     const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
       const sent = JSON.parse(init!.body as string) as { cmd: string };
       return nodeOk(bodies[sent.cmd]!);
     });
 
-    const harness = appWith(fetchImpl);
+    const harness = appWith(fetchImpl, { readGasLimit: CEILING });
     const res = await post(harness.app, {
-      cmds: [envelope("0"), envelope("1"), envelope("2")],
+      cmds: [envelope(failedCmd), envelope(abortedCmd), envelope(okCmd)],
     });
 
     expect(res.status).toBe(200);
