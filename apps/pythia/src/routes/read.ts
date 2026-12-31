@@ -103,7 +103,16 @@ export function registerRead(app: Hono, deps: ReadDeps = {}): void {
         // DEFAULT_READ_GAS_LIMIT. Resolved unconditionally because it is needed on
         // both paths now — as the default budget, and as the cap on what any
         // request may be metered for.
-        const operatorCeiling = deps.readGasLimit ?? loadConfigFromDisk().readGasLimit;
+        // Validated, not just defaulted: `??` passes a NON-FINITE injected figure
+    // straight through, and `Math.min(declared, NaN)` is NaN, which the meter reads
+    // as an UNKNOWN ceiling. On the failure branch that is safe (0), but on the
+    // SUCCESS branch an unknown ceiling is not clamped at all -- so one operator
+    // typo like `Number(process.env.X)` would silently unbound this lane.
+    const operatorCeiling = (typeof deps.readGasLimit === "number" &&
+      Number.isFinite(deps.readGasLimit) &&
+      deps.readGasLimit > 0
+        ? deps.readGasLimit
+        : loadConfigFromDisk().readGasLimit);
         // Effective budget: an explicit body override (validated) wins, else the
         // operator default. The node accepts any ceiling for empty-sender
         // reads, so the default is generous rather than the old 150k budget.

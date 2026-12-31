@@ -223,6 +223,30 @@ describe("POST /stoachain/read dirty read", () => {
     expect(cmd.meta.gasLimit).toBe(1_000_000_000_000_000_000);
   });
 
+  it("ignores a NON-FINITE injected readGasLimit instead of publishing a NaN ceiling", async () => {
+    // `??` only guards null/undefined, so `Number(process.env.PYTHIA_READ_GAS_LIMIT)` on a
+    // typo arrives as NaN. `Math.min(declared, NaN)` is NaN, which the meter reads as an
+    // UNKNOWN ceiling — safe on the failure branch (0), but the SUCCESS branch does not
+    // clamp an unknown ceiling at all, so one typo would silently unbound this lane's
+    // metering. The config figure must win over a figure that is not a number.
+    let seen: number | undefined;
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      await next();
+      seen = c.get("meteredGasCeiling");
+    });
+    registerRead(app, {
+      sources: { primary, fallback },
+      fetchImpl: vi.fn(async () => nodeOk({ ok: true })) as never,
+      readGasLimit: Number.NaN,
+    });
+
+    await post(app, { code: "(f)" });
+
+    expect(seen).not.toBeNaN();
+    expect(Number.isFinite(seen)).toBe(true);
+  });
+
   it("honors a body gasLimit override over the config default", async () => {
     // A caller may pin a per-read budget; the body value wins over config so an
     // expensive read can raise (or lower) its own ceiling.

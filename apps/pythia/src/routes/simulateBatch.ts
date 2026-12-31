@@ -244,7 +244,16 @@ export function registerSimulateBatch(app: Hono, deps: SimulateBatchDeps): void 
       // it inside the fan-out would turn a MAX_SIMULATE_CMDS batch into 250
       // synchronous disk reads on the request path. Resolved AFTER validation, so a
       // 400/413 request never pays for it at all.
-      const operatorCeiling = deps.readGasLimit ?? loadConfigFromDisk().readGasLimit;
+      // Validated, not just defaulted: `??` passes a NON-FINITE injected figure
+    // straight through, and `Math.min(declared, NaN)` is NaN, which the meter reads
+    // as an UNKNOWN ceiling. On the failure branch that is safe (0), but on the
+    // SUCCESS branch an unknown ceiling is not clamped at all -- so one operator
+    // typo like `Number(process.env.X)` would silently unbound this lane.
+    const operatorCeiling = (typeof deps.readGasLimit === "number" &&
+      Number.isFinite(deps.readGasLimit) &&
+      deps.readGasLimit > 0
+        ? deps.readGasLimit
+        : loadConfigFromDisk().readGasLimit);
       // What each command may be METERED for: its own declaration, CAPPED at the
       // operator's figure — `min(callerDeclared, operatorCeiling)`, the same rule
       // `routes/read.ts` publishes as `meteredGasCeiling`. The declaration alone is
