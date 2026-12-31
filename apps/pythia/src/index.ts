@@ -53,6 +53,7 @@ import { BatchStore } from "./broadcast/batchStore.js";
 import { BatchFiller } from "./broadcast/batchFiller.js";
 import { registerBatch } from "./routes/batch.js";
 import { submitShardToTarget } from "./broadcast/submitToTarget.js";
+import { mempoolMember, mempoolStatus } from "./chainweb/mempool.js";
 import { resolveBroadcastTargets } from "./broadcast/targets.js";
 import { loadConfigFromDisk } from "./config/index.js";
 import { loadHubConfig, HubServiceClient } from "./hub/serviceClient.js";
@@ -229,7 +230,12 @@ export const mempoolObserver = new MempoolObserver({
     return new Map(
       Object.entries(polled.results).map(([k, v]) => [
         k,
-        { final: v.status === "final", blockHeight: v.blockHeight },
+        // `expired` is carried through, not flattened away. This adapter used to
+        // reduce the poll's three statuses to one boolean, so a tx whose TTL had
+        // elapsed — unmineable, forever — reached the observer as `final: false`,
+        // indistinguishable from "not mined yet", and was re-polled every 15 s
+        // until PLACEMENT_RETENTION_MS (five days) evicted it (design D1).
+        { final: v.status === "final", expired: v.status === "expired", blockHeight: v.blockHeight },
       ]),
     );
   },
@@ -260,6 +266,23 @@ export const batchFiller = new BatchFiller({
   mempool: mempoolObserver,
   placements: placementStore,
   submitFn: submitShardToTarget,
+  // Chainweb v3.3.0-stoa1's mempool lanes. Both seams are OPTIONAL in the filler
+  // and absent means "exactly today's behaviour", so the adoption is live only
+  // because it is wired HERE — which is also why it must stay wired: without
+  // these two lines the filler silently falls back to a blind capacity constant
+  // and a time-only conviction heuristic.
+  //
+  // `primary === fallback` is deliberate, not a copy-paste: both questions are
+  // about THIS target's own mempool, so no other host could answer them — a
+  // failover would answer a different node's question and manufacture exactly
+  // the verdict we must never manufacture. Accepted cost: `dial` walks its list,
+  // so a target in TRANSPORT failure is attempted twice before we give up. A node
+  // that answers is asked exactly once, and a node that does not answer is down
+  // anyway, so this costs a dead node nothing and a live one nothing.
+  mempoolStatusFn: (target, chainId, fetchImpl) =>
+    mempoolStatus(chainId, { primary: target, fallback: target, fetchImpl }),
+  mempoolMemberFn: (requestKeys, target, chainId, fetchImpl) =>
+    mempoolMember(requestKeys, chainId, { primary: target, fallback: target, fetchImpl }),
 });
 
 // The verifier registry: the ancient-admin-curated Apollo-ownership verify

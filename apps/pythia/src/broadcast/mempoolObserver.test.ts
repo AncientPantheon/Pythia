@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PLACEMENT_RETENTION_MS } from "./db.js";
 import { PlacementStore, type PlacementRecord } from "./placements.js";
-import { MempoolObserver, MAX_KEYS_PER_POLL } from "./mempoolObserver.js";
+import { PollOutputsTooLargeError } from "../reads/poll.js";
+import { MempoolObserver, MAX_KEYS_PER_POLL, type PollOutcome } from "./mempoolObserver.js";
 
 const tmpDirs: string[] = [];
 function placements(): PlacementStore {
@@ -296,5 +297,195 @@ describe("MempoolObserver — the poll is chunked, never one giant request", () 
     expect(sizes.length).toBeGreaterThan(1);
     expect(Math.max(...sizes)).toBeLessThanOrEqual(MAX_KEYS_PER_POLL);
     expect(sizes.reduce((a, b) => a + b, 0)).toBe(250);
+  });
+});
+
+/**
+ * Regression for design R2 — the PERMANENT 413 loop.
+ *
+ * Chainweb v3.3.0-stoa1 caps one `/poll`'s stored OUTPUTS (16 MiB by default) and
+ * answers 413 past it. That refusal is DETERMINISTIC: the identical 100 keys will
+ * be refused forever, so the blanket `catch` that leaves a chunk for the next tick
+ * turned the cap into an endless same-size retry against a node — the bug class
+ * that OOM-killed a StoaChain node on 2026-12-28, reintroduced by their new cap.
+ * The tick must therefore SHRINK the chunk inside the same tick, and must do so
+ * within a bounded number of requests: an unbounded split tree over 100 keys is
+ * 199 requests, which would cure the loop by handing the node even more work.
+ */
+function fakePlacements(count: number, prefix = "rk"): never {
+  const placed = Object.fromEntries(
+    Array.from({ length: count }, (_, i) => [
+      `${prefix}-${i}`,
+      { placedAt: new Date(NOW_MS).toISOString(), placements: [{ targetId: "t", url: "u", pool: "upload" }] },
+    ]),
+  );
+  return { all: () => placed, prune: () => 0 } as never;
+}
+
+function tooLarge(): PollOutputsTooLargeError {
+  return new PollOutputsTooLargeError({ source: "https://node-a", maxOutputBytes: 16 * 1024 * 1024 });
+}
+
+describe("MempoolObserver — a 413 splits the chunk inside the tick (design R2)", () => {
+  it("halves a chunk the node refused as too large and resolves every key from the halves", async () => {
+    // The sequence is the assertion: one 100-key request, refused, then the SAME
+    // tick re-asks as 50 + 50. Without the split those 100 keys stay unresolved
+    // and come back at 100 on the next tick, forever.
+    const sizes: number[] = [];
+    const observer = new MempoolObserver({
+      placements: fakePlacements(100),
+      poll: async (keys) => {
+        sizes.push(keys.length);
+        if (keys.length > 50) throw tooLarge();
+        return new Map(keys.map((k) => [k, { final: true, blockHeight: 5 }]));
+      },
+      clock: () => NOW_MS,
+    });
+
+    await observer.tick();
+
+    expect(sizes).toEqual([100, 50, 50]);
+    expect(observer.snapshot().keys.filter((k) => k.status === "mined")).toHaveLength(100);
+  });
+
+  it("drops a single key that still 413s instead of looping, and still resolves the rest of the tick", async () => {
+    // A one-key chunk cannot be halved. It must be left unresolved for the next
+    // tick and the tick must MOVE ON: splitting forever, or re-asking the same
+    // single key, is the same permanent loop in a smaller body.
+    const calls: string[][] = [];
+    const observer = new MempoolObserver({
+      placements: fakePlacements(2),
+      poll: async (keys) => {
+        calls.push([...keys]);
+        if (keys.includes("rk-0")) throw tooLarge();
+        return new Map(keys.map((k) => [k, { final: true, blockHeight: 9 }]));
+      },
+      clock: () => NOW_MS,
+    });
+
+    await observer.tick();
+
+    // [rk-0, rk-1] refused -> [rk-0] refused and dropped -> [rk-1] resolves.
+    expect(calls).toEqual([["rk-0", "rk-1"], ["rk-0"], ["rk-1"]]);
+    expect(observer.lookup("rk-0")?.status).toBe("pending");
+    expect(observer.lookup("rk-1")?.status).toBe("mined");
+  });
+
+  it("does NOT split on any other error — the chunk is left unresolved exactly as before", async () => {
+    // Lock on today's behaviour. A transient 500 or a socket reset is not
+    // size-related: halving it doubles the requests a struggling node receives.
+    const sizes: number[] = [];
+    const observer = new MempoolObserver({
+      placements: fakePlacements(100),
+      poll: async (keys) => {
+        sizes.push(keys.length);
+        throw new Error("connect ECONNREFUSED");
+      },
+      clock: () => NOW_MS,
+    });
+
+    await observer.tick();
+
+    expect(sizes).toEqual([100]);
+    expect(observer.snapshot().keys.every((k) => k.status === "pending")).toBe(true);
+  });
+
+  it("stays inside 2 x ceil(K/100) requests when EVERY request is refused as too large", async () => {
+    // The worst case is the one that matters: a full halving tree down to single
+    // keys is 2L-1 requests per chunk (199 for 100 keys), which would answer an
+    // overloaded node by flooding it. The per-tick split budget is what bounds it.
+    const keyCount = 1000;
+    const sizes: number[] = [];
+    const observer = new MempoolObserver({
+      placements: fakePlacements(keyCount),
+      poll: async (keys) => {
+        sizes.push(keys.length);
+        throw tooLarge();
+      },
+      clock: () => NOW_MS,
+    });
+
+    await observer.tick();
+
+    const chunks = Math.ceil(keyCount / MAX_KEYS_PER_POLL);
+    // Both halves of the bound: it DID split (or the assertion below would pass
+    // by doing nothing at all), and it never exceeded one extra request per chunk.
+    expect(sizes.length).toBeGreaterThan(chunks);
+    expect(sizes.length).toBeLessThanOrEqual(2 * chunks);
+    expect(observer.snapshot().keys.every((k) => k.status === "pending")).toBe(true);
+  });
+});
+
+/**
+ * Design D1 — an EXPIRED key must stop being polled.
+ *
+ * `pollConfirmations` reports `status: "expired"` for a chainweb `TxExpired`
+ * result: the TTL elapsed, the tx is in no block, and it can NEVER be mined. The
+ * observer used to receive that as `final: false`, i.e. as "still pending", so a
+ * dead key was re-polled every 15 s until PLACEMENT_RETENTION_MS (2.5 × the max
+ * TTL — five days) evicted it. Five days of requests, per expired key, for an
+ * answer the node has already given. Expired is therefore RESOLVED here, exactly
+ * as mined is, and it stays visible: the point is to stop polling it, not to hide it.
+ */
+describe("MempoolObserver — expired keys are resolved, not re-polled (design D1)", () => {
+  it("caches an expired key as \"expired\" while a mined and an unmined sibling are unaffected", async () => {
+    const observer = new MempoolObserver({
+      placements: fakePlacements(3),
+      poll: async (keys) => {
+        const answered = new Map<string, PollOutcome>();
+        for (const k of keys) {
+          if (k === "rk-0") answered.set(k, { final: false, expired: true });
+          else if (k === "rk-1") answered.set(k, { final: true, blockHeight: 77 });
+        }
+        return answered;
+      },
+      clock: () => NOW_MS,
+    });
+
+    await observer.tick();
+
+    expect(observer.lookup("rk-0")?.status).toBe("expired");
+    expect(observer.lookup("rk-1")?.status).toBe("mined");
+    expect(observer.lookup("rk-1")?.blockHeight).toBe(77);
+    expect(observer.lookup("rk-2")?.status).toBe("pending");
+  });
+
+  it("omits the expired key from the NEXT tick's poll, exactly as it omits a mined one", async () => {
+    // The whole point of the third status. If this key comes back in the second
+    // tick's list, it comes back in every tick's list for five days.
+    const calls: string[][] = [];
+    const observer = new MempoolObserver({
+      placements: fakePlacements(2),
+      poll: async (keys) => {
+        calls.push([...keys]);
+        return new Map(keys.filter((k) => k === "rk-0").map((k) => [k, { final: false, expired: true }]));
+      },
+      clock: () => NOW_MS,
+    });
+
+    await observer.tick();
+    await observer.tick();
+
+    expect(calls[0]).toEqual(["rk-0", "rk-1"]);
+    expect(calls[1]).toEqual(["rk-1"]);
+  });
+
+  it("keeps an expired key visible but counts it as neither pending nor occupying a node", async () => {
+    // Visible (the admin view and the public key route are how a caller learns the
+    // tx died), but NOT load: an expired tx holds no mempool slot and will never
+    // hold one, so counting it as pending would inflate the published utilisation
+    // with dead keys for the whole retention window.
+    const observer = new MempoolObserver({
+      placements: fakePlacements(2),
+      poll: async (keys) => new Map(keys.filter((k) => k === "rk-0").map((k) => [k, { final: false, expired: true }])),
+      clock: () => NOW_MS,
+    });
+
+    await observer.tick();
+    const { totals, byTarget } = observer.load();
+
+    expect(observer.snapshot().keys.map((k) => k.status)).toEqual(["expired", "pending"]);
+    expect(totals.upload).toEqual({ pending: 1, mined: 0, pilingUp: 0 });
+    expect(byTarget.get("t")).toEqual({ unmined: 1, pilingUp: 0 });
   });
 });

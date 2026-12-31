@@ -1,7 +1,24 @@
+import { PollOutputsTooLargeError } from "../reads/poll.js";
 import { PLACEMENT_RETENTION_MS } from "./db.js";
 import type { PlacementStore } from "./placements.js";
 
-export type MempoolStatus = "pending" | "mined" | "piling-up";
+/**
+ * `"expired"` is a FOURTH value and a RESOLVED one (design D1): the node reported
+ * chainweb's `TxExpired`, so the tx's TTL elapsed while it was in no block and it
+ * can never be mined. It is terminal in the same way `"mined"` is — the tick stops
+ * polling it — but it is NOT mined, so it is counted into no pool bucket and no
+ * node's load. Treating it as `"pending"` is what re-polled dead keys every 15 s
+ * for the five days of {@link PLACEMENT_RETENTION_MS}.
+ */
+export type MempoolStatus = "pending" | "mined" | "piling-up" | "expired";
+
+/** Has the node given a TERMINAL answer for this key? Mined and expired both end
+ * the conversation, and `tick()` excludes both from the next poll; everything else
+ * is still worth asking about. One predicate so the key list and the rollups can
+ * never disagree about what "done" means. */
+function isResolved(status: MempoolStatus | undefined): boolean {
+  return status === "mined" || status === "expired";
+}
 
 export interface MempoolKeyView {
   requestKey: string;
@@ -52,12 +69,48 @@ export interface MempoolLoadRollup {
   byTarget: Map<string, MempoolTargetLoad>;
 }
 
+/**
+ * Add ONE cached key to the pool totals {@link MempoolObserver.load} and
+ * {@link MempoolObserver.snapshot} both publish. Shared by the two because a
+ * regression test exists purely to prove they agree: two copies of this
+ * three-way count drifted apart the moment a fourth status arrived.
+ *
+ * `"expired"` lands in NO bucket. It is not pending (nothing is waiting for it),
+ * not mined (it never made a block), and not piling up (it occupies nothing), so
+ * the three published counts no longer sum to the key count — deliberately. The
+ * public `/api/mempool` divides `pending + pilingUp` by fleet capacity to publish
+ * utilisation; folding dead keys into either term would report a node as loaded
+ * with transactions that no longer exist, for the five days they stay cached.
+ * `snapshot().keys` and `lookup()` still carry the status itself, which is where
+ * a caller is meant to learn that its tx died.
+ */
+function countInto(
+  totals: { upload: MempoolPoolTotals; observation: MempoolPoolTotals },
+  pool: string,
+  status: MempoolStatus,
+): void {
+  const bucket = pool === "upload" ? totals.upload : pool === "observation" ? totals.observation : undefined;
+  if (!bucket) return;
+  if (status === "mined") bucket.mined += 1;
+  else if (status === "piling-up") bucket.pilingUp += 1;
+  else if (status === "pending") bucket.pending += 1;
+}
+
 /** Resolve a batch of request keys to their CONFIRMATION outcome (the same
  * primitive `POST /stoachain/poll` already uses). A key still pending is
- * simply ABSENT from the returned map. */
-export type PollConfirmationFn = (
-  requestKeys: string[],
-) => Promise<Map<string, { final: boolean; blockHeight?: number }>>;
+ * simply ABSENT from the returned map — an EXPIRED one is present and flagged,
+ * because "the node has answered, and the answer is never" is information the
+ * absence of a key cannot carry. */
+export interface PollOutcome {
+  final: boolean;
+  /** The node answered `TxExpired`: TTL elapsed, in no block, unmineable forever.
+   * Optional so a poll implementation that cannot distinguish it (or a node that
+   * never reports it) keeps today's pending/final behaviour unchanged. */
+  expired?: boolean;
+  blockHeight?: number;
+}
+
+export type PollConfirmationFn = (requestKeys: string[]) => Promise<Map<string, PollOutcome>>;
 
 export interface MempoolObserverOptions {
   placements: PlacementStore;
@@ -85,8 +138,30 @@ const DEFAULT_PILING_UP_AFTER_MS = 5 * 60_000;
  * nothing ever resolved — see reads/poll.ts), but an unbounded request is
  * unbounded regardless: one busy day rebuilds the same shape. 100 is the figure
  * the node operator asked for.
+ *
+ * 100 keys is still not a guarantee of an ACCEPTABLE RESPONSE. Chainweb
+ * v3.3.0-stoa1 caps the stored outputs one `/poll` may return (16 MiB by default)
+ * and answers HTTP 413 past it, so 100 fat keys can exceed a limit that 100 thin
+ * ones do not. That refusal is where {@link MempoolObserver.pollChunk}'s halving
+ * takes over (design R2): the ceiling the operator asked for is the STARTING size,
+ * and the node's own cap decides how much smaller this particular 100 has to get.
  */
 export const MAX_KEYS_PER_POLL = 100;
+
+/**
+ * Smallest per-tick budget of extra (split) requests, used when the tick has too
+ * few chunks for {@link MempoolObserver.tick}'s `ceil(K/100)` budget to pay for a
+ * halving at all.
+ *
+ * 2 is the floor because a single refused chunk splits into exactly TWO halves:
+ * a budget of 1 would re-ask the first half and silently abandon the second for
+ * the whole tick, so the smallest possible tick could never demonstrate the fix
+ * it exists for. The cost is one request above the doubled bound in a tick that
+ * holds at most 100 keys — not the request shape the 2026-12-28 incident was
+ * about, which was thousands of keys in one body.
+ */
+const MIN_SPLIT_REQUESTS_PER_TICK = 2;
+
 const DEFAULT_INTERVAL_MS = 15_000;
 
 /**
@@ -116,12 +191,13 @@ export class MempoolObserver {
     this.intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS;
   }
 
-  /** One resolution pass: poll every known key not already cached as
-   * "mined", and update the cache from the result. Best-effort — a transient
-   * poll error just retries next tick (the unresolved keys stay as they were). */
+  /** One resolution pass: poll every known key not already RESOLVED (mined or
+   * expired — see {@link isResolved}), and update the cache from the result.
+   * Best-effort — a transient poll error just retries next tick (the unresolved
+   * keys stay as they were). */
   async tick(): Promise<void> {
     const entries = this.placements.all();
-    const keys = Object.keys(entries).filter((rk) => this.cache.get(rk)?.status !== "mined");
+    const keys = Object.keys(entries).filter((rk) => !isResolved(this.cache.get(rk)?.status));
     if (keys.length === 0) {
       // Still evict: a fleet that has gone quiet is exactly when the cache
       // would otherwise sit on its whole history forever.
@@ -134,14 +210,26 @@ export class MempoolObserver {
     // costs only its own keys — they simply stay unresolved until the next tick,
     // which is the same outcome as a failed whole-poll but for 100 keys rather
     // than thousands.
-    const outcomes = new Map<string, { final: boolean; blockHeight?: number }>();
+    //
+    // The split budget is shared by the WHOLE tick, and is what keeps `pollChunk`'s
+    // halving from curing a 413 loop by flooding the node instead: one extra
+    // request per chunk, so a tick costs at most `2 × ceil(K/100)` requests (plus
+    // the {@link MIN_SPLIT_REQUESTS_PER_TICK} floor) no matter how many chunks are
+    // refused. Exhausting it leaves the remaining halves unresolved, which is
+    // precisely today's outcome for a failed chunk.
+    //
+    // It is spent FIRST-COME, so one badly over-cap chunk can drill itself down to
+    // single keys and leave the later chunks un-split for this tick. That is the
+    // intended trade: outputs only exist for MINED txs, so a sub-chunk that comes
+    // back under the cap resolves and leaves the key list for good — the backlog
+    // shrinks from the front across ticks instead of every chunk inching down at
+    // once, and the per-tick request ceiling holds either way.
+    const outcomes = new Map<string, PollOutcome>();
+    const splitBudget = {
+      left: Math.max(MIN_SPLIT_REQUESTS_PER_TICK, Math.ceil(keys.length / MAX_KEYS_PER_POLL)),
+    };
     for (let i = 0; i < keys.length; i += MAX_KEYS_PER_POLL) {
-      const chunk = keys.slice(i, i + MAX_KEYS_PER_POLL);
-      try {
-        for (const [k, v] of await this.poll(chunk)) outcomes.set(k, v);
-      } catch {
-        // leave this chunk unresolved; the next tick retries it
-      }
+      await this.pollChunk(keys.slice(i, i + MAX_KEYS_PER_POLL), outcomes, splitBudget);
     }
 
     const now = this.clock();
@@ -149,8 +237,16 @@ export class MempoolObserver {
       const entry = entries[rk];
       const placement = entry.placements[0];
       const outcome = outcomes.get(rk);
-      const status: MempoolStatus =
-        outcome?.final ? "mined" : now - new Date(entry.placedAt).getTime() >= this.pilingUpAfterMs ? "piling-up" : "pending";
+      // `final` is checked before `expired` on purpose: a key the node reports as
+      // mined IS mined, whatever else came back with it, and the mined reading is
+      // the one with a block height behind it.
+      const status: MempoolStatus = outcome?.final
+        ? "mined"
+        : outcome?.expired
+          ? "expired"
+          : now - new Date(entry.placedAt).getTime() >= this.pilingUpAfterMs
+            ? "piling-up"
+            : "pending";
       this.cache.set(rk, {
         status,
         targetId: placement?.targetId ?? "",
@@ -163,6 +259,53 @@ export class MempoolObserver {
     // AFTER the refresh, so a key the store has already pruned cannot be
     // re-admitted by this very tick and then outlive the window.
     this.evict();
+  }
+
+  /**
+   * Poll ONE chunk, halving it if the node refused it for SIZE (design R2).
+   *
+   * HTTP 413 `poll outputs too large` is a DETERMINISTIC refusal: the identical
+   * keys at the identical size will be refused forever. Leaving such a chunk to
+   * the next tick — what the blanket `catch` below still does for every other
+   * error — therefore re-offers a request that cannot ever succeed, every 15 s,
+   * for the five days a key is retained. That is the 2026-12-28 incident's bug
+   * class wearing the node's new output cap as a hat, so this one error (and only
+   * this one) is answered by shrinking the batch inside the SAME tick.
+   *
+   * Three things bound it, because "retry smaller" is itself a way to flood a node:
+   * - a single key is never split further. It cannot be, and re-asking it would be
+   *   the same-size retry with extra steps, so it is dropped for this tick and
+   *   left unresolved — the next tick retries it exactly as any failed chunk.
+   * - every retry spends from the tick-wide `budget`, so the worst case is linear
+   *   in the backlog rather than the `2L-1` requests a full halving tree over L
+   *   keys would cost (199 for one 100-key chunk).
+   * - the halves are awaited one after the other. Firing them concurrently would
+   *   hand the node the same total work in the same instant, which is the opposite
+   *   of what shrinking the batch is for.
+   *
+   * Any other failure keeps today's behaviour byte for byte: the chunk is left
+   * unresolved and the tick moves on. A transient 500 or a reset socket is not a
+   * size problem, and halving it would only double what a struggling node receives.
+   */
+  private async pollChunk(
+    chunk: string[],
+    outcomes: Map<string, PollOutcome>,
+    budget: { left: number },
+  ): Promise<void> {
+    try {
+      for (const [k, v] of await this.poll(chunk)) outcomes.set(k, v);
+    } catch (error) {
+      if (!(error instanceof PollOutputsTooLargeError) || chunk.length <= 1) {
+        // leave this chunk unresolved; the next tick retries it
+        return;
+      }
+      const mid = Math.ceil(chunk.length / 2);
+      for (const half of [chunk.slice(0, mid), chunk.slice(mid)]) {
+        if (budget.left <= 0) return;
+        budget.left -= 1;
+        await this.pollChunk(half, outcomes, budget);
+      }
+    }
   }
 
   /**
@@ -206,18 +349,17 @@ export class MempoolObserver {
     };
     const byTarget = new Map<string, MempoolTargetLoad>();
     for (const v of this.cache.values()) {
-      const bucket = v.pool === "upload" ? totals.upload : v.pool === "observation" ? totals.observation : undefined;
-      if (bucket) {
-        if (v.status === "mined") bucket.mined += 1;
-        else if (v.status === "piling-up") bucket.pilingUp += 1;
-        else bucket.pending += 1;
-      }
+      countInto(totals, v.pool, v.status);
       let row = byTarget.get(v.targetId);
       if (!row) {
         row = { unmined: 0, pilingUp: 0 };
         byTarget.set(v.targetId, row);
       }
-      if (v.status === "mined") continue;
+      // Expired joins mined in counting towards NO node's load: the tx is dead, it
+      // holds no mempool slot, and it will never hold one again. Counting it as
+      // unmined would publish a node as busy with keys that no longer exist, for
+      // the whole retention window.
+      if (isResolved(v.status)) continue;
       row.unmined += 1;
       if (v.status === "piling-up") row.pilingUp += 1;
     }
@@ -241,12 +383,7 @@ export class MempoolObserver {
         placedAt: v.placedAt,
         blockHeight: v.blockHeight,
       });
-      const bucket = v.pool === "upload" ? totals.upload : v.pool === "observation" ? totals.observation : undefined;
-      if (bucket) {
-        if (v.status === "mined") bucket.mined += 1;
-        else if (v.status === "piling-up") bucket.pilingUp += 1;
-        else bucket.pending += 1;
-      }
+      countInto(totals, v.pool, v.status);
     }
     return { keys, totals };
   }

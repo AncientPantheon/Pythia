@@ -9,18 +9,53 @@ vi.mock("./db.js", () => ({
 
 import {
   BatchFiller,
+  MAX_MEMBER_QUERIES_PER_TICK,
   MAX_PLACEMENTS_PER_TICK,
   NODE_MEMPOOL_CAPACITY,
   type BatchFillerOptions,
 } from "./batchFiller.js";
+import type { MempoolMembership } from "../chainweb/mempool.js";
 import type { BatchStore, BatchItem } from "./batchStore.js";
 import { withBroadcastTransaction } from "./db.js";
 import type { MempoolKeyView, MempoolSnapshot } from "./mempoolObserver.js";
 import type { PlacementStore } from "./placements.js";
+import type { TargetSubmitResult } from "./submitToTarget.js";
 
 // Fixed instant so `isExpired`'s own `nowSeconds` math is deterministic across tests.
 const NOW_MS = 2_000_000_000_000;
 const NOW_SECONDS = Math.floor(NOW_MS / 1000);
+
+/** The chain every canned batch lives on. Not 0, so a test can prove a node query names
+ * the BATCH's own chain rather than a default that happens to be right. */
+const BATCH_CHAIN_ID = 5;
+
+type StatusFn = NonNullable<BatchFillerOptions["mempoolStatusFn"]>;
+type MemberFn = NonNullable<BatchFillerOptions["mempoolMemberFn"]>;
+
+/** A node that answers `GET mempool/status` with a fixed occupancy. */
+function statusOf(pending: number, capacity = NODE_MEMPOOL_CAPACITY): StatusFn {
+  return vi.fn(async () => ({ pending, capacity }));
+}
+
+/** A node that answers `POST mempool/member` with ONE verdict for every key asked about. */
+function memberAll(verdict: MempoolMembership): MemberFn {
+  return vi.fn(async (requestKeys: string[]) => new Map(requestKeys.map((k) => [k, verdict])));
+}
+
+/** Which targets a `mempoolStatusFn` spy was asked about, in call order. */
+function askedTargets(fn: StatusFn): string[] {
+  return vi.mocked(fn).mock.calls.map((call) => call[0].id);
+}
+
+/** How many legs each target was offered, by target id. */
+function offersPerTarget(submitFn: ReturnType<typeof vi.fn>): Map<string, number> {
+  const perTarget = new Map<string, number>();
+  for (const call of submitFn.mock.calls) {
+    const id = (call[0] as { id: string }).id;
+    perTarget.set(id, (perTarget.get(id) ?? 0) + 1);
+  }
+  return perTarget;
+}
 
 /** A signed-cmd fixture whose `meta.creationTime`/`meta.ttl` land `offsetSeconds`
  * away from `NOW_SECONDS`, same shape `ttl.ts`'s `isExpired()` parses. */
@@ -63,6 +98,11 @@ function makeBatches(queued: QueuedEntry[], placed: PlacedEntry[]): BatchStore {
     requeue: vi.fn(),
     sweepExpired: vi.fn(() => 0),
     prune: vi.fn(() => 0),
+    // Step 5 resolves a CONVICTED leg's chain through the batch it belongs to: the placed
+    // projection deliberately carries no `chain_id` (see `allPlacedAcrossBatches`), and a
+    // membership query has to name a chain. BATCH_CHAIN_ID is deliberately not 0 so a test
+    // can tell the batch's own chain from a hardcoded default.
+    status: vi.fn((batchId: string) => ({ batchId, chainId: BATCH_CHAIN_ID })),
   } as unknown as BatchStore;
 }
 
@@ -148,6 +188,7 @@ function makeDrainableBatches(count: number, batchId = "b1"): { batches: BatchSt
     }),
     sweepExpired: vi.fn(() => 0),
     prune: vi.fn(() => 0),
+    status: vi.fn((id: string) => ({ batchId: id, chainId: BATCH_CHAIN_ID })),
   } as unknown as BatchStore;
   return { batches, items };
 }
@@ -1264,6 +1305,559 @@ describe("BatchFiller", () => {
     await fillerOneTarget.tick();
 
     expect(submitOneTarget.mock.calls[0][0]).toMatchObject({ id: "node-a" });
+  });
+
+  // ---------------------------------------------------------------------------------
+  // REAL HEADROOM (design D5 / announcement item 2). `NODE_MEMPOOL_CAPACITY` minus OUR OWN
+  // placed keys is an UPPER BOUND that can be arbitrarily wrong: it is blind to every other
+  // client on the node. Being wrong pushes past the real ceiling into a mempool that
+  // SILENTLY TRUNCATES the overflow while still returning request keys, so the legs read as
+  // placed, never mine, and are indistinguishable from slow ones until their TTL lapses.
+  // ---------------------------------------------------------------------------------
+
+  it("offers only as many legs as the NODE's own occupancy leaves room for, not the blind constant", async () => {
+    // The node is 90% full and almost none of it is ours: today's figure says ~10,000 free,
+    // the node says 1,000. `pending` GROWS with what we place, because we are part of the
+    // node's own count — which is exactly why the real reading must not have our keys
+    // subtracted from it a second time.
+    const { batches, items } = makeDrainableBatches(1500);
+    let ours = 0;
+    const mempoolStatusFn: StatusFn = vi.fn(async () => ({ pending: 9000 + ours, capacity: 10_000 }));
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async (_t, cmds) => {
+      ours += 1;
+      return { accepted: 1, keys: [`rk-${indexOfOfferedCmd(items, cmds[0])}`] };
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => emptySnapshot() }, // none of the 9,000 are ours
+      placements: makePlacements(),
+      submitFn,
+      mempoolStatusFn,
+      clock: () => NOW_MS,
+    });
+
+    for (let tick = 0; tick < 4; tick += 1) await filler.tick();
+
+    // 1,000 free slots, placed 500 at a time, and then NOTHING — not the 1,500 the
+    // constant would have authorised, 500 of which the node would have silently dropped.
+    expect(submitFn).toHaveBeenCalledTimes(1000);
+  });
+
+  // THE FAIL-SAFE LOCK (D5): headroom must never become a hard dependency on a reachable
+  // node. `mempoolStatus` returns null on ANY failure or unexpected shape and a bad
+  // injection could still throw; both must land on EXACTLY today's figure for that target —
+  // the constant minus our own placed keys — never on "no room" and never on "full
+  // capacity, place freely".
+  it("falls back to today's constant-based figure for a target whose status read fails", async () => {
+    const { batches } = makeDrainableBatches(500);
+    // node-a: 9,990 of OUR keys, so today's figure is 10. node-c: 9,995, so 5.
+    const occupied = [
+      ...occupiedMempoolKeys("node-a", "https://a", NODE_MEMPOOL_CAPACITY - 10),
+      ...occupiedMempoolKeys("node-c", "https://c", NODE_MEMPOOL_CAPACITY - 5),
+    ];
+    const mempoolStatusFn: StatusFn = vi.fn(async (target) => {
+      if (target.id === "node-a") return null; // the documented "cannot tell you" answer
+      if (target.id === "node-c") throw new Error("socket hang up"); // a bad injection
+      return { pending: 0, capacity: NODE_MEMPOOL_CAPACITY };
+    });
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk"] }));
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [
+        { id: "node-a", url: "https://a", pool: "upload" },
+        { id: "node-b", url: "https://b", pool: "upload" },
+        { id: "node-c", url: "https://c", pool: "upload" },
+      ],
+      mempool: { snapshot: () => snapshotWithKeys(occupied) },
+      placements: makePlacements(),
+      submitFn,
+      mempoolStatusFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    const offers = offersPerTarget(submitFn);
+    // Exactly today's behaviour on both unanswered targets — not a share of the 500.
+    expect(offers.get("node-a")).toBe(10);
+    expect(offers.get("node-c")).toBe(5);
+    expect(offers.get("node-b")).toBe(485);
+  });
+
+  // THE BUDGET (R3). The filler routinely holds 25,000 placed legs. Asking the node about
+  // every placed key would be ceil(25,000/100) = 250 extra requests every 15 seconds —
+  // worse than the bug being fixed. One GET per TARGET per tick, and nothing else.
+  it("asks each target for its status exactly ONCE per tick, whatever the backlog", async () => {
+    const { batches } = makeDrainableBatches(5000);
+    const mempoolStatusFn = statusOf(0);
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk"] }));
+    const filler = new BatchFiller({
+      batches,
+      targets: () => fleetOf(6),
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      mempoolStatusFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    // 6, the number of SLOTS — not 50 (a request per 100 queued keys), not 500 (one per
+    // placed leg), and not 6 x anything.
+    expect(mempoolStatusFn).toHaveBeenCalledTimes(6);
+    expect(askedTargets(mempoolStatusFn).sort()).toEqual(["node-0", "node-1", "node-2", "node-3", "node-4", "node-5"]);
+    expect(submitFn).toHaveBeenCalledTimes(MAX_PLACEMENTS_PER_TICK);
+  });
+
+  it("offers nothing at all to a node reporting itself at or past capacity", async () => {
+    const { batches } = makeDrainableBatches(10);
+    const mempoolStatusFn: StatusFn = vi.fn(async (target) =>
+      target.id === "over-node"
+        ? { pending: 10_500, capacity: 10_000 } // past its own ceiling: 0 free, NOT -500
+        : { pending: 0, capacity: 10_000 },
+    );
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk"] }));
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [
+        { id: "over-node", url: "https://over", pool: "upload" },
+        { id: "spare-node", url: "https://spare", pool: "upload" },
+      ],
+      mempool: { snapshot: () => emptySnapshot() }, // none of its load is ours
+      placements: makePlacements(),
+      submitFn,
+      mempoolStatusFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    const offers = offersPerTarget(submitFn);
+    expect(offers.get("over-node")).toBeUndefined();
+    expect(offers.get("spare-node")).toBe(10);
+  });
+
+  // ---------------------------------------------------------------------------------
+  // DETERMINISTIC REJECTIONS (announcement item 6). Chainweb v3.3.0-stoa1 moved /send
+  // rejections from a bare 500 to a 400 carrying the reason, and a 500 now means a real
+  // node problem; `submitToTarget` derives `retryable` from that STATUS. The filler used to
+  // treat every non-success identically — one target strike, item left queued, retried — so
+  // a transaction that will NEVER be accepted cost three offers an hour, forever.
+  // ---------------------------------------------------------------------------------
+
+  /** Offer counts over five ticks of a four-leg batch whose HEAD always comes back with
+   * `badResult`, on a one-node fleet. The head is the interesting row: the queued read is
+   * strict FIFO, so it is re-read first every tick for as long as it stays queued. */
+  async function fiveTicksWithPoisonedHead(
+    badResult: TargetSubmitResult,
+  ): Promise<{ head: number; others: number; placed: number }> {
+    const { batches, items } = makeDrainableBatches(4);
+    const offered: number[] = [];
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async (_t, cmds) => {
+      const index = indexOfOfferedCmd(items, cmds[0]);
+      offered.push(index);
+      return index === 0 ? badResult : { accepted: 1, keys: [`rk-${index}`] };
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "only-node", url: "https://only", pool: "upload" }],
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    for (let tick = 0; tick < 5; tick += 1) await filler.tick();
+
+    return {
+      head: offered.filter((index) => index === 0).length,
+      others: offered.filter((index) => index !== 0).length,
+      placed: callCount(batches.markPlaced),
+    };
+  }
+
+  it("stops offering an item the node DETERMINISTICALLY refused, instead of spending three attempts on it", async () => {
+    const { head, others, placed } = await fiveTicksWithPoisonedHead({
+      accepted: 0,
+      keys: null,
+      failure: "status 400: Validation failed: insufficient gas price",
+      status: 400,
+      retryable: false,
+    });
+
+    // Two offers, not four: the strikes are exhausted in ONE go, and the second offer is
+    // only there because the boot prune at the end of tick 1 deliberately clears the strike
+    // map (the designed hourly retry cadence — the row is deferred, never abandoned).
+    expect(head).toBe(2);
+    // ...and the rest of the batch flowed on the very first tick regardless.
+    expect(others).toBe(3);
+    expect(placed).toBe(3);
+  });
+
+  // REGRESSION LOCK. A 5xx is "a real node problem" in 3.3.0 — transient, and the same
+  // bytes may well be accepted next tick. It must keep costing exactly three attempts.
+  it("keeps today's three-attempt behaviour for a RETRYABLE (5xx) rejection", async () => {
+    const { head, others } = await fiveTicksWithPoisonedHead({
+      accepted: 0,
+      keys: null,
+      failure: "status 503: service unavailable",
+      status: 503,
+      retryable: true,
+    });
+
+    expect(head).toBe(4);
+    expect(others).toBe(3);
+  });
+
+  // REGRESSION LOCK. ABSENT means "not classified" (the malformed-2xx path wave 1 left
+  // untouched), NOT "non-retryable". Reading absence as a deterministic refusal would
+  // silently stop re-offering legs no node has ever actually adjudicated.
+  it("keeps today's three-attempt behaviour when `retryable` is absent", async () => {
+    const { head, others } = await fiveTicksWithPoisonedHead({
+      accepted: 0,
+      keys: null,
+      failure: "invalid response shape",
+    });
+
+    expect(head).toBe(4);
+    expect(others).toBe(3);
+  });
+
+  // The TARGET accounting is untouched on this path, and that is the point: a node that
+  // adjudicates one leg's bytes and refuses them has told us nothing about its health.
+  // Standing it down over that would be the self-inflicted outage the consecutive-strike
+  // design already exists to prevent.
+  it("keeps using a target for the rest of the batch after it deterministically refuses one leg", async () => {
+    const { batches, items } = makeDrainableBatches(4);
+    const offered: number[] = [];
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async (_t, cmds) => {
+      const index = indexOfOfferedCmd(items, cmds[0]);
+      offered.push(index);
+      return index === 0
+        ? { accepted: 0, keys: null, failure: "status 400: bad signature", status: 400, retryable: false }
+        : { accepted: 1, keys: [`rk-${index}`] };
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "only-node", url: "https://only", pool: "upload" }],
+      mempool: { snapshot: () => emptySnapshot() },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    // Every remaining leg still offered, to the SAME node, within the same tick.
+    expect(offered).toEqual([0, 1, 2, 3]);
+    expect(offersPerTarget(submitFn).get("only-node")).toBe(4);
+    expect(callCount(batches.markPlaced)).toBe(3);
+  });
+
+  // ---------------------------------------------------------------------------------
+  // CONVICTION CONFIRMED BY THE NODE (design D4 / announcement item 1). The derived time
+  // threshold has been rewritten three times and one version convicted 10,000 healthy legs
+  // in a single tick, because every number in it stands in for a question only the node can
+  // answer. `POST mempool/member` is that question — asked ONLY about legs the threshold
+  // has ALREADY convicted, so the extra requests are bounded by the number of CONVICTIONS
+  // and never by the backlog. The heuristic proposes; the node confirms.
+  // ---------------------------------------------------------------------------------
+
+  /** The arguments of one `mempoolMemberFn` call. */
+  function memberCall(fn: MemberFn, nth: number): { keys: string[]; targetId: string; chainId: number } {
+    const call = vi.mocked(fn).mock.calls[nth]!;
+    return { keys: call[0], targetId: call[1].id, chainId: call[2] };
+  }
+
+  // THE HEADLINE. A leg the node is still HOLDING is healthy and the threshold was simply
+  // wrong about it. Requeueing it re-offers a transaction a node already has — a duplicate
+  // in a second mempool, round trips stolen from the legs that really are undelivered, and
+  // at cohort scale exactly the re-offering signature that OOM-killed a partner's node.
+  it("does NOT requeue a leg past the threshold that the node reports it is still holding", async () => {
+    const subject = placedPilingUp(1, 45 * 60_000, 0); // 1 placed, so the 30-min floor governs
+    const batches = makeBatches([], subject.entries);
+    const mempoolMemberFn = memberAll("pending");
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(subject.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(callCount(batches.requeue)).toBe(0);
+    // Asked once, about that one key, of the node that HOLDS it, on the BATCH's own chain.
+    expect(mempoolMemberFn).toHaveBeenCalledTimes(1);
+    expect(memberCall(mempoolMemberFn, 0)).toEqual({
+      keys: ["rk-placed-0"],
+      targetId: "node-a",
+      chainId: BATCH_CHAIN_ID,
+    });
+  });
+
+  // `unknown` explicitly INCLUDES "already in a block" and "no room", so it is not evidence
+  // of loss and must never be read as confirmation — it falls back to the threshold verdict,
+  // which is today's behaviour exactly.
+  it("requeues a leg past the threshold the node reports as `unknown`, exactly as today", async () => {
+    const subject = placedPilingUp(1, 45 * 60_000, 0);
+    const batches = makeBatches([], subject.entries);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(subject.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn: memberAll("unknown"),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(batches.requeue).toHaveBeenCalledWith("b1", 0);
+    expect(callCount(batches.requeue)).toBe(1);
+  });
+
+  // `badlisted` means that node DROPPED it after it failed while the node was building a
+  // block, and will refuse it for up to 2 days. Re-offering it to the same node is
+  // guaranteed waste for two days, so the existing "prefer a target other than the item's
+  // own prior one" rule has to be what carries it — which it is, because `requeue` keeps
+  // `target_id` on the row.
+  it("requeues a BADLISTED leg and offers it to a DIFFERENT node", async () => {
+    const { batches, items } = makeDrainableBatches(1);
+    let attempt = 0;
+    // A FRESH request key per placement, like a real node: the second placement of the same
+    // leg is a different transaction in a different mempool.
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async (_t, cmds) => {
+      attempt += 1;
+      return { accepted: 1, keys: [`rk-${indexOfOfferedCmd(items, cmds[0])}-${attempt}`] };
+    });
+    let keysNow: MempoolKeyView[] = [];
+    const filler = new BatchFiller({
+      batches,
+      targets: () => fleetOf(2),
+      mempool: { snapshot: () => snapshotWithKeys(keysNow) },
+      placements: makePlacements(),
+      submitFn,
+      mempoolMemberFn: memberAll("badlisted"),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick(); // lands on node-0
+    expect(offersPerTarget(submitFn).get("node-0")).toBe(1);
+
+    // Now that node reports it piling-up well past the floor, and badlisted when asked.
+    keysNow = [{ ...pilingUpFor(items[0]!.requestKey!, 45 * 60_000), targetId: "node-0" }];
+    await filler.tick(); // convicted, confirmed dropped, requeued
+    expect(callCount(batches.requeue)).toBe(1);
+
+    await filler.tick(); // re-offered — and NOT to the node that badlisted it
+    expect(submitFn).toHaveBeenCalledTimes(2);
+    expect(offersPerTarget(submitFn).get("node-1")).toBe(1);
+  });
+
+  // The client THROWS when the whole request fails, deliberately: an empty map would make
+  // "the node did not answer" identical to "the node is not holding these", and those demand
+  // opposite actions. On silence we make NO membership-based decision for that chunk and
+  // re-offer NOTHING this tick — the design's own instruction. A genuinely lost leg waits
+  // one more 15s tick and is reconsidered then (its age only grows, so the conviction is
+  // sticky); re-offering on silence would duplicate healthy legs into a second mempool at up
+  // to the per-tick bound, which is the failure that actually killed a node.
+  it("requeues nothing from a chunk the node could not answer, and does not crash the tick", async () => {
+    const subject = placedPilingUp(3, 45 * 60_000, 0);
+    const batches = makeBatches([], subject.entries);
+    const mempoolMemberFn: MemberFn = vi.fn(async () => {
+      throw new Error("all sources failed");
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(subject.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    await expect(filler.tick()).resolves.toBeUndefined();
+
+    expect(mempoolMemberFn).toHaveBeenCalledTimes(1);
+    expect(callCount(batches.requeue)).toBe(0);
+  });
+
+  // THE BUDGET (R3), and it is the design. Convictions can be thousands at batch scale; the
+  // membership checks may not scale with them. MAX_MEMBER_QUERIES_PER_TICK is
+  // MAX_PLACEMENTS_PER_TICK / MAX_KEYS_PER_MEMBER_QUERY = 500/100 = 5: a tick cannot
+  // re-place more than 500 legs anyway, so confirming more than 500 convictions buys
+  // nothing a tick can act on. Convictions past the cap keep today's threshold-only
+  // behaviour, which is safe by construction.
+  it("caps membership checks at MAX_MEMBER_QUERIES_PER_TICK however many legs are convicted", async () => {
+    // 25,000 placed -> ~21.3 h threshold, so a 30-hour age convicts; 2,000 of them do.
+    const convicted = placedPilingUp(2000, 30 * 3_600_000, 0);
+    const batches = makeBatches([], [...convicted.entries, ...inertPlacedBacklog(23_000, "node-a")]);
+    const mempoolMemberFn = memberAll("unknown");
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(convicted.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    // 5 requests, not the 20 that chunking 2,000 keys at 100 would be, and emphatically not
+    // the 250 that asking about all 25,000 placed keys would be.
+    expect(mempoolMemberFn).toHaveBeenCalledTimes(MAX_MEMBER_QUERIES_PER_TICK);
+    const keysAsked = vi.mocked(mempoolMemberFn).mock.calls.flatMap((call) => call[0]);
+    expect(Math.max(...vi.mocked(mempoolMemberFn).mock.calls.map((call) => call[0].length))).toBe(100);
+    expect(keysAsked).toHaveLength(500);
+    // Recovery is NOT reduced by the cap: every convicted leg is still requeued, the
+    // unconfirmed ones on exactly today's threshold-only verdict.
+    expect(callCount(batches.requeue)).toBe(2000);
+  });
+
+  // The heuristic GATES the query, and that is what makes the budget unbypassable: a leg
+  // the threshold has not convicted is never asked about at all, so no amount of backlog
+  // can turn this into a scan of the placed set.
+  it("never asks the node about a leg the threshold has not convicted", async () => {
+    const old = placedPilingUp(1, 45 * 60_000, 0); // past the 30-min floor
+    const young = placedPilingUp(1, 6 * 60_000, 1); // piling-up, but nowhere near it
+    const batches = makeBatches([], [...old.entries, ...young.entries]);
+    const mempoolMemberFn = memberAll("pending");
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys([...old.keys, ...young.keys]) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(mempoolMemberFn).toHaveBeenCalledTimes(1);
+    expect(memberCall(mempoolMemberFn, 0).keys).toEqual(["rk-placed-0"]);
+    expect(callCount(batches.requeue)).toBe(0);
+  });
+
+  // ---------------------------------------------------------------------------------
+  // EXPIRED PLACEMENTS (design D1). The observer gained a fourth status from chainweb
+  // v3.3.0-stoa1's `TxExpired`: the TTL elapsed while the transaction sat in NO block, so it
+  // can never be mined by anyone. Before that status existed such a leg read as pending ->
+  // piling-up and was eventually recycled by the threshold. Now it matches neither the
+  // `mined` branch nor the `piling-up` one, so without an explicit clause the row sits in
+  // `placed` — where `sweepExpired` never looks (batchStore.ts:628) — until the 7-day
+  // abandoned-batch prune, and the caller waiting on that leg is never told it died.
+  // ---------------------------------------------------------------------------------
+
+  /** A placed leg whose mempool key reads `expired`, placed `agoMs` ago. */
+  function expiredPlacement(agoMs: number): { entries: PlacedEntry[]; keys: MempoolKeyView[] } {
+    return {
+      entries: [
+        {
+          batchId: "b1",
+          item: { index: 0, cmd: undefined, state: "placed", requestKey: "rk-expired", targetId: "node-a" } as BatchItem,
+        },
+      ],
+      keys: [{ ...pilingUpFor("rk-expired", agoMs), status: "expired" }],
+    };
+  }
+
+  it("requeues an EXPIRED placement on the very next tick, without waiting out the presumed-lost threshold", async () => {
+    // Two minutes old: inside the 30-minute floor, let alone any derived threshold. If the
+    // clause were folded into the piling-up branch instead, this leg would sit untouched.
+    const expired = expiredPlacement(2 * 60_000);
+    const batches = makeBatches([], expired.entries);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(expired.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(batches.requeue).toHaveBeenCalledWith("b1", 0);
+    expect(batches.markMined).not.toHaveBeenCalled();
+  });
+
+  // THE ORDERING LOCK. Membership describes what ONE node is holding this instant; expiry
+  // is a statement about what can ever be mined. If they disagree, the chain wins — so an
+  // expired leg must never even be offered to the membership query, let alone spared by it.
+  it("requeues an expired leg even when the node would report it as still PENDING", async () => {
+    const expired = expiredPlacement(45 * 60_000); // old enough that the threshold would convict too
+    const batches = makeBatches([], expired.entries);
+    const mempoolMemberFn = memberAll("pending");
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(expired.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(batches.requeue).toHaveBeenCalledWith("b1", 0);
+    // Never asked about at all: expiry is not a conviction awaiting confirmation.
+    expect(mempoolMemberFn).not.toHaveBeenCalled();
+  });
+
+  // REGRESSION LOCK: the new clause is for `expired` ONLY. A merely piling-up leg still
+  // waits out the full derived threshold, exactly as today.
+  it("still makes a merely piling-up leg wait out the whole derived threshold", async () => {
+    const slow = placedPilingUp(1, 2 * 60_000, 0);
+    const batches = makeBatches([], slow.entries);
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(slow.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(callCount(batches.requeue)).toBe(0);
+  });
+
+  // The headroom loop needed NO change for the fourth status, and this is the filler-side
+  // proof rather than an assumption about the observer: an expired transaction is held by
+  // nobody, so it must cost no headroom. The loop counts `pending` and `piling-up` only —
+  // an explicit allow-list, not "everything that is not mined".
+  it("charges no headroom for expired keys, so a node full of them is still fully offerable", async () => {
+    const { batches } = makeDrainableBatches(10);
+    const deadKeys: MempoolKeyView[] = occupiedMempoolKeys("node-a", "https://a", NODE_MEMPOOL_CAPACITY).map((key) => ({
+      ...key,
+      status: "expired",
+    }));
+    const submitFn = vi.fn<BatchFillerOptions["submitFn"]>(async () => ({ accepted: 1, keys: ["rk"] }));
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(deadKeys) },
+      placements: makePlacements(),
+      submitFn,
+      clock: () => NOW_MS,
+    });
+
+    await filler.tick();
+
+    expect(submitFn).toHaveBeenCalledTimes(10);
   });
 
   // A tick runs on a 15s interval for the whole life of the process. Under

@@ -1,3 +1,4 @@
+import type { MempoolMembership, MempoolStatusReading } from "../chainweb/mempool.js";
 import type { FetchImpl } from "../dial/index.js";
 import {
   CHAIN_ABSORPTION_LEGS_PER_SEC,
@@ -6,7 +7,7 @@ import {
   LOST_FACTOR,
 } from "./batchStore.js";
 import { withBroadcastTransaction } from "./db.js";
-import type { MempoolSnapshot } from "./mempoolObserver.js";
+import { MAX_KEYS_PER_POLL, type MempoolSnapshot } from "./mempoolObserver.js";
 import type { PlacementStore } from "./placements.js";
 import type { TargetSubmitResult } from "./submitToTarget.js";
 import { isExpired } from "./ttl.js";
@@ -38,6 +39,31 @@ export const NODE_MEMPOOL_CAPACITY = 10_000;
  * that never parses `cmd`, so a few MB rather than the ~105 MB above, but not bounded.
  */
 export const MAX_PLACEMENTS_PER_TICK = 500;
+
+/**
+ * Request keys per `mempool/member` query — the SAME 100 the poll uses, imported
+ * rather than re-declared so the two can never drift. It is the figure the node
+ * operator asked for after a 117 KB poll body contributed to OOM-killing his node
+ * (see {@link MAX_KEYS_PER_POLL}); nothing about asking a different endpoint makes
+ * a bigger body kinder.
+ */
+const MAX_KEYS_PER_MEMBER_QUERY = MAX_KEYS_PER_POLL;
+
+/**
+ * The most `mempool/member` requests ONE tick may issue, whatever the backlog.
+ *
+ * Derived, not chosen: a tick can re-place at most {@link MAX_PLACEMENTS_PER_TICK}
+ * legs, so confirming more than 500 convictions buys nothing this tick could act
+ * on, and at {@link MAX_KEYS_PER_MEMBER_QUERY} keys a request that is 500/100 = 5.
+ *
+ * The cap matters because convictions are not bounded by anything else: a cohort
+ * crossing the threshold together can be thousands of legs, and `ceil(C/100)` would
+ * put 20 extra POSTs on a node for a 2,000-leg cohort and 250 for the full 25,000
+ * backlog — the request growth this whole adoption promised not to add (design R3).
+ * Convictions past the cap simply keep today's threshold-only verdict, which is the
+ * behaviour the endpoint is REPLACING, so degradation is never worse than today.
+ */
+export const MAX_MEMBER_QUERIES_PER_TICK = MAX_PLACEMENTS_PER_TICK / MAX_KEYS_PER_MEMBER_QUERY;
 
 const DEFAULT_INTERVAL_MS = 15_000;
 
@@ -160,6 +186,19 @@ function presumedLostThresholdMs(peakPlacedCount: number): number {
   return Math.max(PLACEMENT_PRESUMED_LOST_FLOOR_MS, expectedDrainMs * LOST_FACTOR);
 }
 
+/** One placed row's identity — all step 5's writes need. */
+interface PlacedRef {
+  batchId: string;
+  index: number;
+}
+
+/** A placed leg the derived threshold has convicted, carrying what it takes to ask the
+ * node that holds it whether the conviction is sound. */
+interface Conviction extends PlacedRef {
+  requestKey: string;
+  targetId: string;
+}
+
 export interface BatchFillerOptions {
   batches: BatchStore;
   targets: () => Array<{ id: string; url: string; pool: "upload" | "observation" }>;
@@ -174,6 +213,44 @@ export interface BatchFillerOptions {
     chainId: number,
     fetchImpl: FetchImpl,
   ) => Promise<TargetSubmitResult>;
+  /**
+   * Ask ONE target's node what its own mempool occupancy is, for one chain
+   * (`GET mempool/status`, design D5 / announcement item 2) — the real headroom
+   * that replaces {@link NODE_MEMPOOL_CAPACITY} minus our own placed keys.
+   *
+   * Injected with an `Fn` suffix for the same reasons as `submitFn`: the keyless
+   * scanner bans the bare client method names tree-wide, and a seam here is what
+   * lets these tests assert the per-tick REQUEST COUNT, which is the binding
+   * constraint on this whole adoption (design R3).
+   *
+   * OPTIONAL, and absent it the filler behaves exactly as it did before: every
+   * target starts at the constant. That is the same fail-safe D5 demands of a
+   * null reading, so an unwired deployment is a safe deployment rather than a
+   * broken one. `apps/pythia/src/index.ts` is what wires the real client.
+   */
+  mempoolStatusFn?: (
+    target: { id: string; url: string },
+    chainId: number,
+    fetchImpl: FetchImpl,
+  ) => Promise<MempoolStatusReading | null>;
+  /**
+   * Ask ONE target's node which of `requestKeys` it is still holding for one chain
+   * (`POST mempool/member`, design D4 / announcement item 1).
+   *
+   * Injected on the same `Fn`-suffixed seam as `submitFn` and `mempoolStatusFn`,
+   * and for the same reason: the per-tick REQUEST COUNT is the constraint this
+   * feature lives or dies by, and a seam is what lets a test assert it.
+   *
+   * It THROWS (never an empty map) when the whole request fails — see
+   * `mempoolMember`. OPTIONAL: absent, every conviction keeps the derived
+   * threshold's verdict, i.e. exactly today's behaviour.
+   */
+  mempoolMemberFn?: (
+    requestKeys: string[],
+    target: { id: string; url: string },
+    chainId: number,
+    fetchImpl: FetchImpl,
+  ) => Promise<Map<string, MempoolMembership>>;
   fetchImpl?: FetchImpl;
   /** ms-epoch clock (injectable for deterministic TTL tests). */
   clock?: () => number;
@@ -196,6 +273,8 @@ export class BatchFiller {
   private readonly mempool: BatchFillerOptions["mempool"];
   private readonly placements: PlacementStore;
   private readonly submitFn: BatchFillerOptions["submitFn"];
+  private readonly mempoolStatusFn: BatchFillerOptions["mempoolStatusFn"];
+  private readonly mempoolMemberFn: BatchFillerOptions["mempoolMemberFn"];
   private readonly fetchImpl: FetchImpl | undefined;
   private readonly clock: () => number;
   private readonly intervalMs: number;
@@ -222,6 +301,8 @@ export class BatchFiller {
     this.mempool = opts.mempool;
     this.placements = opts.placements;
     this.submitFn = opts.submitFn;
+    this.mempoolStatusFn = opts.mempoolStatusFn;
+    this.mempoolMemberFn = opts.mempoolMemberFn;
     this.fetchImpl = opts.fetchImpl;
     this.clock = opts.clock ?? (() => Date.now());
     this.intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS;
@@ -254,6 +335,157 @@ export class BatchFiller {
     }
   }
 
+  /**
+   * Which of the threshold's CONVICTIONS the node itself has overturned, by request
+   * key (`POST mempool/member` — design D4, announcement item 1).
+   *
+   * The verdicts, and why each is what it is:
+   * - `pending`   — the node IS holding it, so the threshold was wrong and the leg is
+   *   healthy. SPARED. This is the entire value of the endpoint: requeueing a leg a
+   *   node already holds duplicates it into a second mempool and spends round trips
+   *   the genuinely undelivered legs need, which at cohort scale is the re-offering
+   *   signature that OOM-killed a partner's node.
+   * - `badlisted` — the node DROPPED it (it failed while that node built a block) and
+   *   will refuse it for up to 2 days. Requeued, and the existing "prefer a target
+   *   other than the item's own prior one" rule is what sends it elsewhere: `requeue`
+   *   keeps `target_id` on the row precisely so that preference still has an input.
+   * - `unknown`   — NOT evidence of loss: it explicitly includes "already in a block"
+   *   and "no room". Falls back to the threshold verdict, i.e. today's behaviour.
+   *
+   * A THROW means the request failed as a whole (the client throws rather than
+   * returning an empty map, because "the node did not answer" and "the node is not
+   * holding these" demand opposite actions). Every key in that chunk is then SPARED
+   * for this tick: no membership-based decision is made, and nothing is re-offered.
+   * That is the cheaper error. A genuinely lost leg waits one more 15s tick and is
+   * reconsidered then — conviction is sticky, because age only grows — whereas
+   * re-offering on silence duplicates up to a whole cohort of healthy legs into
+   * second mempools, which is the failure that has actually happened. A target that
+   * is permanently silent is also the case the STRANDED branch already covers the
+   * moment an operator takes it out of the fleet.
+   *
+   * Bounded by {@link MAX_MEMBER_QUERIES_PER_TICK}, chunked at
+   * {@link MAX_KEYS_PER_MEMBER_QUERY}, and SEQUENTIAL like the poll's chunks — these
+   * can be many bodies aimed at ONE node, which is exactly the shape that has to be
+   * paced, unlike the one-per-node status reads.
+   */
+  private async sparedByNode(
+    convicted: Conviction[],
+    targets: Array<{ id: string; url: string }>,
+  ): Promise<Set<string>> {
+    const spared = new Set<string>();
+    const memberFn = this.mempoolMemberFn;
+    if (!memberFn || convicted.length === 0) return spared;
+    const fetchImpl = this.fetchImpl ?? globalThis.fetch;
+
+    // One query names one node AND one chain, so convictions group by both. The chain
+    // comes from the leg's BATCH: `allPlacedAcrossBatches` is a deliberately narrow
+    // projection that carries no `chain_id`, and widening it is another module's
+    // business — so it is read here, once per convicted BATCH (not per leg, and only
+    // when there are convictions at all), and memoized for the tick. Asking the wrong
+    // chain would answer `unknown` for keys the node is actually holding, manufacturing
+    // the one verdict we must never manufacture.
+    const chainOfBatch = new Map<string, number | undefined>();
+    const targetById = new Map(targets.map((target) => [target.id, target]));
+    const groups = new Map<string, { target: { id: string; url: string }; chainId: number; rows: Conviction[] }>();
+    for (const row of convicted) {
+      if (!chainOfBatch.has(row.batchId)) {
+        chainOfBatch.set(row.batchId, this.batches.status(row.batchId)?.chainId);
+      }
+      const chainId = chainOfBatch.get(row.batchId);
+      const target = targetById.get(row.targetId);
+      // No chain or no target means no question can be asked — and unlike a throw,
+      // nothing was asked, so there is no silence to respect: today's threshold verdict
+      // stands, which is the pre-existing behaviour for this leg.
+      if (chainId === undefined || target === undefined) continue;
+      const groupKey = `${target.id}\u0000${chainId}`;
+      const group = groups.get(groupKey) ?? { target, chainId, rows: [] };
+      group.rows.push(row);
+      groups.set(groupKey, group);
+    }
+
+    let budget = MAX_MEMBER_QUERIES_PER_TICK;
+    for (const group of groups.values()) {
+      for (let i = 0; i < group.rows.length; i += MAX_KEYS_PER_MEMBER_QUERY) {
+        // Out of budget: every remaining conviction keeps the threshold's verdict, which
+        // is the behaviour this endpoint replaces rather than a new failure mode.
+        if (budget === 0) return spared;
+        budget -= 1;
+        const chunk = group.rows.slice(i, i + MAX_KEYS_PER_MEMBER_QUERY);
+        try {
+          const memberships = await memberFn(
+            chunk.map((row) => row.requestKey),
+            group.target,
+            group.chainId,
+            fetchImpl,
+          );
+          for (const row of chunk) {
+            if (memberships.get(row.requestKey) === "pending") spared.add(row.requestKey);
+          }
+        } catch {
+          for (const row of chunk) spared.add(row.requestKey);
+        }
+      }
+    }
+    return spared;
+  }
+
+  /**
+   * Replace the per-target headroom ESTIMATE with what each node says about itself
+   * (`GET mempool/status` — design D5, announcement item 2).
+   *
+   * ## The budget is the point (design R3)
+   *
+   * At most ONE GET per target per tick: six for today's six slots, and the figure
+   * does not move with the backlog, the number of batches, or the number of keys.
+   * Asking per placed key instead would be ceil(25,000/100) = 250 extra requests
+   * every 15 seconds at the backlog this filler routinely holds — worse than the
+   * blindness it would cure. Issued CONCURRENTLY, unlike the observer's sequential
+   * poll chunks: that loop is sequential to stop one node being handed many bodies
+   * at once, whereas these are one request each to DIFFERENT nodes, so the only
+   * thing serializing them would buy is T dial timeouts in a row on a dead fleet.
+   *
+   * ## Fail-safe, non-negotiable (D5)
+   *
+   * `null` — the client's documented answer to any failure or unexpected shape —
+   * and a throw from a mis-wired injection BOTH leave that target's estimate
+   * untouched, i.e. exactly today's behaviour for that target. A node that cannot
+   * answer must never become a node we refuse to use.
+   *
+   * ## Do NOT subtract our own keys from a real reading
+   *
+   * Our placements are already inside the node's `pending` count — we are one of
+   * its clients. Subtracting them again would charge every leg twice and silently
+   * halve throughput, and nothing downstream would look wrong.
+   */
+  private async applyNodeReportedHeadroom(
+    headroom: Map<string, number>,
+    targets: Array<{ id: string; url: string }>,
+    chainId: number | undefined,
+  ): Promise<void> {
+    const statusFn = this.mempoolStatusFn;
+    // Nothing queued means no chain to ask about and nothing to place anyway, so the
+    // tick spends NO request at all — an idle fleet is the steady state of most ticks.
+    if (!statusFn || chainId === undefined) return;
+    const fetchImpl = this.fetchImpl ?? globalThis.fetch;
+
+    const readings = await Promise.all(
+      targets.map(async (target) => {
+        try {
+          return [target.id, await statusFn(target, chainId, fetchImpl)] as const;
+        } catch {
+          return [target.id, null] as const;
+        }
+      }),
+    );
+
+    for (const [targetId, reading] of readings) {
+      if (!reading) continue;
+      // Floored at 0: a node past its own ceiling has no room, and a negative would
+      // be arithmetic nobody downstream is expecting.
+      headroom.set(targetId, Math.max(0, reading.capacity - reading.pending));
+    }
+  }
+
   private async drain(): Promise<void> {
     const nowMs = this.clock();
     const nowSeconds = Math.floor(nowMs / 1000);
@@ -265,9 +497,18 @@ export class BatchFiller {
     // materialized and can therefore coexist with the bounded read below.
     this.batches.sweepExpired(nowSeconds);
 
-    // Step 2: estimated per-target headroom, starting every current target at
+    // Step 2: ESTIMATED per-target headroom, starting every current target at
     // full capacity and subtracting one per pending/piling-up key already
-    // occupying it (a mined key costs no headroom).
+    // occupying it. Only those two statuses are load: a `mined` key is resolved,
+    // and an `expired` one was never in a block and is no longer held by anyone,
+    // so neither costs headroom. The predicate is an explicit allow-list rather
+    // than "anything that is not mined", which is why the observer's new
+    // `expired` status needed no change here.
+    //
+    // It is an ESTIMATE because it subtracts only the keys WE placed: it is blind
+    // to every other client on that node, so it is an upper bound that can be
+    // arbitrarily wrong. Step 3b replaces it with the node's own figure wherever
+    // the node will give one.
     const snapshot = this.mempool.snapshot();
     const headroom = new Map<string, number>();
     for (const target of currentTargets) {
@@ -293,6 +534,18 @@ export class BatchFiller {
     const readLimit = Math.min(totalHeadroom, MAX_PLACEMENTS_PER_TICK);
     const stillQueued: Array<{ batchId: string; chainId: number; item: BatchItem }> =
       totalHeadroom > 0 ? this.batches.allQueuedAcrossBatches(readLimit) : [];
+
+    // Step 3b: the node's OWN occupancy replaces the estimate wherever it can be had.
+    //
+    // After the read, not before, and that is a deliberate trade. The query names a
+    // CHAIN, and the only thing that says which chain this tick is working is the queued
+    // read itself; asking about all ten chains per target would multiply the GET budget
+    // by ten, against a fleet whose request count we promised not to raise. So the READ
+    // stays bounded by exactly today's figure (an upper bound, itself capped by
+    // MAX_PLACEMENTS_PER_TICK), while PLACEMENT obeys the node. The cost is that a tick
+    // can read rows it then declines to place — the same shape the per-tick bound already
+    // has, and rows are cheap next to a silently truncated insert.
+    await this.applyNodeReportedHeadroom(headroom, currentTargets, stillQueued[0]?.chainId);
 
     // Step 4: drip-feed those queued items onto targets with headroom, in
     // targets()'s own order, preferring a target other than the item's own
@@ -402,8 +655,30 @@ export class BatchFiller {
         // target; only a RUN of them stands it down (see `strikes`). The ITEM is
         // charged too, so a row no node will ever take eventually stops being offered
         // instead of standing the fleet down forever (see ITEM_STRIKES).
+        //
+        // The TARGET strike is charged on this path exactly as before, including for a
+        // deterministic refusal, and that is deliberate. Removing it would leave a
+        // misconfigured node that answers 4xx to EVERYTHING — a gateway serving 403 or
+        // 404 on /send — free to absorb one offer per queued row, every tick, which is
+        // the dead-but-still-listed absorption the target strikes exist to stop. It is
+        // safe to keep because a strike is CONSECUTIVE: the very next accepted leg
+        // clears it, so one refused leg among healthy ones never stands a node down.
         strikes.set(target.id, (strikes.get(target.id) ?? 0) + 1);
-        this.itemStrikes.set(itemKey, (this.itemStrikes.get(itemKey) ?? 0) + 1);
+        // An explicitly NON-RETRYABLE result exhausts the item's strikes in one go.
+        // `retryable === false` is derived from the HTTP status (4xx), so the node
+        // ADJUDICATED these exact bytes and refused them: the same bytes will be refused
+        // again, and spending three offers an hour forever to re-learn that was costing
+        // the fleet round trips that the legs still waiting needed. Not a new terminal
+        // state and not a deleted row: the hourly prune clears this map, so the row is
+        // retried every hour — which is what a deterministic rejection that stops being
+        // deterministic (a node upgrade, a restored balance) needs.
+        //
+        // `undefined` is NOT this path. It means "not classified" (wave 1 left it so on
+        // the unchanged malformed-2xx path), and absence must keep today's behaviour.
+        this.itemStrikes.set(
+          itemKey,
+          result.retryable === false ? ITEM_STRIKES : (this.itemStrikes.get(itemKey) ?? 0) + 1,
+        );
       }
     }
 
@@ -434,19 +709,72 @@ export class BatchFiller {
     this.peakPlaced = placed.length === 0 ? 0 : Math.max(this.peakPlaced, placed.length);
     const presumedLostMs = presumedLostThresholdMs(this.peakPlaced);
     if (placed.length > 0) {
+      // Classified FIRST, written LAST. The membership confirmation below is async, and
+      // better-sqlite3 refuses a transaction function that returns a promise outright, so
+      // the awaits cannot sit inside the commit — and holding a write transaction open
+      // across node round-trips would block the routes' own appends for the whole tick
+      // anyway. The classification pass is pure: it reads, decides, and writes nothing.
+      const toMine: PlacedRef[] = [];
+      const toRequeue: PlacedRef[] = [];
+      /** Legs the THRESHOLD has convicted, which is all the node is ever asked about. */
+      const convicted: Conviction[] = [];
+
+      for (const { batchId, item } of placed) {
+        const mempoolKey = item.requestKey ? mempoolByKey.get(item.requestKey) : undefined;
+        if (mempoolKey?.status === "mined") {
+          toMine.push({ batchId, index: item.index });
+          continue;
+        }
+        // STRANDED: no target at all, or placed on a node that has left the fleet.
+        // Requeued unasked — there is no node to ask, and no membership answer could
+        // change the fact that nothing is holding it on our behalf.
+        if (item.targetId === undefined || !currentTargetIds.has(item.targetId)) {
+          toRequeue.push({ batchId, index: item.index });
+          continue;
+        }
+        // EXPIRED: the node reported chainweb's `TxExpired` — the TTL elapsed while the
+        // transaction was in NO block, so it can never be mined, by anyone, ever. Requeued
+        // IMMEDIATELY rather than waiting out presumedLostMs for a piling-up reading that
+        // will now never arrive: before the observer learned this status such a leg read as
+        // piling-up and was eventually recycled, and without this clause it matches neither
+        // the mined nor the piling-up branch and sits in `placed` until the 7-day abandoned
+        // prune. Requeueing is also what brings the row back within reach of step 1's
+        // `sweepExpired`, which only ever looks at `queued` (batchStore.ts:628) — so this is
+        // what makes the caller waiting on that leg hear `expired-undelivered` at all.
+        //
+        // Checked BEFORE the conviction branch, and that ordering is load-bearing: an
+        // expired leg is never offered to `mempoolMember`, so no membership verdict can
+        // spare it. If a node did report `pending` for a key the chain says is expired, the
+        // CHAIN WINS — membership describes what one node is holding this instant, while
+        // expiry is a statement about what can ever be mined.
+        if (mempoolKey?.status === "expired") {
+          toRequeue.push({ batchId, index: item.index });
+          continue;
+        }
+        // PRESUMED LOST: the derived threshold PROPOSES, and (design D4) the node
+        // CONFIRMS. Only these legs are ever asked about, which is what bounds the extra
+        // requests to the convictions rather than to the backlog.
+        if (
+          mempoolKey?.status === "piling-up" &&
+          nowMs - new Date(mempoolKey.placedAt).getTime() >= presumedLostMs &&
+          item.requestKey !== undefined
+        ) {
+          convicted.push({
+            batchId,
+            index: item.index,
+            requestKey: item.requestKey,
+            targetId: item.targetId,
+          });
+        }
+      }
+
+      const spared = await this.sparedByNode(convicted, currentTargets);
+
       withBroadcastTransaction(() => {
-        for (const { batchId, item } of placed) {
-          const mempoolKey = item.requestKey ? mempoolByKey.get(item.requestKey) : undefined;
-          if (mempoolKey?.status === "mined") {
-            this.batches.markMined(batchId, item.index);
-          } else if (
-            item.targetId === undefined ||
-            !currentTargetIds.has(item.targetId) ||
-            (mempoolKey?.status === "piling-up" &&
-              nowMs - new Date(mempoolKey.placedAt).getTime() >= presumedLostMs)
-          ) {
-            this.batches.requeue(batchId, item.index);
-          }
+        for (const row of toMine) this.batches.markMined(row.batchId, row.index);
+        for (const row of toRequeue) this.batches.requeue(row.batchId, row.index);
+        for (const row of convicted) {
+          if (!spared.has(row.requestKey)) this.batches.requeue(row.batchId, row.index);
         }
       });
     }
