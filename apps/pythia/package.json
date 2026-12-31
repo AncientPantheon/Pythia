@@ -1,7 +1,7 @@
 {
   "name": "@ancientpantheon/pythia",
   "version": "3.6.0",
-  "description": "Pythia gateway service \u2014 the private Hono runtime that serves the pooled, failover-safe read API. Deployed, never published.",
+  "description": "Pythia gateway service — the private Hono runtime that serves the pooled, failover-safe read API. Deployed, never published.",
   "private": true,
   "type": "module",
   "engines": {
@@ -17,14 +17,14 @@
     "clean": "rimraf dist"
   },
   "dependencies": {
-    "@ancientpantheon/codex": "^1.8.1",
-    "@ancientpantheon/khronoton-core": "^0.31.0",
+    "@ancientpantheon/codex": "^1.15.0",
+    "@ancientpantheon/khronoton-core": "^0.37.7",
     "@ancientpantheon/pythia-client": "*",
     "@hono/node-server": "^2.0.0",
     "@noble/curves": "^1.9.7",
     "@noble/hashes": "^1.8.0",
     "@ouronet/dalos-crypto": "^4.5.1",
-    "@ouronet/ouronet-core": "^4.6.0",
+    "@ouronet/ouronet-core": "^5.5.0",
     "@ouronet/talos-registry": "^2.27.0",
     "@stoachain/kadena-stoic-legacy": "^4.4.0",
     "@stoachain/stoa-core": "^4.4.0",
