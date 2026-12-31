@@ -2036,6 +2036,247 @@ describe("BatchFiller", () => {
     expect(callCount(batches.requeue)).toBe(1);
   });
 
+  // -----------------------------------------------------------------------------------
+  // THE SILENCE RUN IS COUNTED PER LEG. The run used to be counted per TARGET, and three
+  // separate review passes each found the same HIGH by a different route: no bound at all,
+  // a budget guard that skipped the bookkeeping after the loop, and a target sitting in
+  // both the answered and the silent set. Every fix was correct; the shape was the problem.
+  // The invariant -- "no leg is spared for silence more than MEMBER_QUERY_SILENT_TICKS
+  // consecutive ticks" -- was EMERGENT from per-target counters plus two reconciliation
+  // loops plus a budget guard, so each new code path was a fresh chance to bypass it and
+  // the consequence was identical every time: a convicted leg spared forever, left
+  // `placed` where `sweepExpired` never looks, lost in silence until the 7-day prune while
+  // the caller is told `placed`. Counting on the LEG makes the spare and the count the
+  // same two lines, so nothing -- budget guard, early return, loop restructure, set
+  // membership -- can separate them. These tests pin the invariant from the outside.
+  // -----------------------------------------------------------------------------------
+
+  // THE HEADLINE GUARD, and the one thing the cap must never touch. `pending` means the
+  // node says it IS holding the transaction, so sparing it is correct every tick,
+  // indefinitely: requeueing it duplicates a healthy leg into a second mempool, which at
+  // cohort scale is the re-offering signature that OOM-killed a partner's node. A cap on
+  // `pending` spares would delete this endpoint's entire reason to exist. Only SILENCE is
+  // capped, because only silence is the absence of an answer.
+  it("spares a leg the node answers `pending` for INDEFINITELY, far past the silence cap", async () => {
+    const subject = placedPilingUp(1, 45 * 60_000, 0);
+    const batches = makeBatches([], subject.entries);
+    const mempoolMemberFn = memberAll("pending");
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(subject.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    const TICKS = 10; // >> MEMBER_QUERY_SILENT_TICKS, by more than a factor of three
+    for (let tick = 0; tick < TICKS; tick += 1) await filler.tick();
+
+    // The node really was asked every tick — otherwise this proves nothing about spares.
+    expect(callCount(mempoolMemberFn)).toBe(TICKS);
+    expect(callCount(batches.requeue)).toBe(0);
+  });
+
+  // The finding-3 shape, which must stay fixed: a node under memory pressure answers some
+  // requests and times out others. Routed by KEY rather than by call parity, so the pin
+  // does not depend on how many times or in what order a tick happens to ask.
+  it("requeues the leg whose OWN chunk has been silent three ticks running, while the target answers its other chunk throughout", async () => {
+    const COUNT = MAX_KEYS_PER_POLL * 2; // two chunks, one target, one chain
+    const subject = placedPilingUp(COUNT, 45 * 60_000, 0);
+    const answeredKey = subject.keys[0]!.requestKey;
+    const batches = makeBatches([], subject.entries);
+    const mempoolMemberFn: MemberFn = vi.fn(async (keys: string[]) => {
+      if (!keys.includes(answeredKey)) throw new Error("timed out");
+      return new Map(keys.map((k) => [k, "pending" as MempoolMembership]));
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(subject.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    const silentLeg = COUNT - 1;
+    await filler.tick();
+    await filler.tick();
+    expect(batches.requeue).not.toHaveBeenCalledWith("b1", silentLeg);
+
+    // Third consecutive silence about THIS leg: the threshold's own verdict stands, which
+    // is the behaviour the endpoint replaces rather than a new failure mode.
+    await filler.tick();
+    expect(batches.requeue).toHaveBeenCalledWith("b1", silentLeg);
+    // The answered chunk's legs are untouched: the node said it is holding them.
+    expect(batches.requeue).not.toHaveBeenCalledWith("b1", 0);
+  });
+
+  // The per-target count's real cost, in the regime the bound exists for. A node that is
+  // silent about a DIFFERENT chunk each tick never answers "yes" about everything, but no
+  // single leg has gone unanswered twice running — and it is legs, not nodes, that get
+  // requeued. Per-target counting banked those unrelated silences into one shared run and
+  // requeued a leg the node had answered `pending` about in the very previous tick.
+  it("does NOT requeue any leg when the target's silence ROTATES between its chunks, so no leg is ever silent twice running", async () => {
+    const COUNT = MAX_KEYS_PER_POLL * 2;
+    const subject = placedPilingUp(COUNT, 45 * 60_000, 0);
+    const firstChunkKey = subject.keys[0]!.requestKey;
+    const batches = makeBatches([], subject.entries);
+    let call = 0;
+    let silences = 0;
+    const mempoolMemberFn: MemberFn = vi.fn(async (keys: string[]) => {
+      const tickIndex = Math.floor(call / 2); // exactly two chunks are asked per tick
+      call += 1;
+      const isFirstChunk = keys.includes(firstChunkKey);
+      if (isFirstChunk === (tickIndex % 2 === 0)) {
+        silences += 1;
+        throw new Error("timed out");
+      }
+      return new Map(keys.map((k) => [k, "pending" as MempoolMembership]));
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(subject.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    const TICKS = 6;
+    for (let tick = 0; tick < TICKS; tick += 1) await filler.tick();
+
+    // The target was silent about something on EVERY one of those ticks — a per-target run
+    // of six, double the bound — so this is squarely in the regime the bound governs.
+    expect(silences).toBe(TICKS);
+    expect(callCount(batches.requeue)).toBe(0);
+  });
+
+  // CONSECUTIVE, not cumulative, on the leg's own axis: an answer about THIS leg wipes its
+  // run rather than pausing it, because a node that answered about it has proved it
+  // answers about it. Were it cumulative, a leg on a node with one bad tick an hour would
+  // eventually be requeued out from under a healthy mempool on the strength of failures
+  // hours apart.
+  it("does not requeue a leg silent twice, answered, then silent twice again — the run is consecutive, not cumulative", async () => {
+    const COUNT = MAX_KEYS_PER_POLL * 2;
+    const subject = placedPilingUp(COUNT, 45 * 60_000, 0);
+    const answeredKey = subject.keys[0]!.requestKey;
+    const batches = makeBatches([], subject.entries);
+    // The first chunk answers throughout; the second — the subject leg's — runs this
+    // script, so the leg's own run is broken by its own chunk's answer.
+    const script = [true, true, false, true, true];
+    let subjectCalls = 0;
+    const mempoolMemberFn: MemberFn = vi.fn(async (keys: string[]) => {
+      if (!keys.includes(answeredKey)) {
+        const silent = script[subjectCalls] ?? true;
+        subjectCalls += 1;
+        if (silent) throw new Error("timed out");
+      }
+      return new Map(keys.map((k) => [k, "pending" as MempoolMembership]));
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(subject.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    for (let tick = 0; tick < script.length; tick += 1) await filler.tick();
+
+    expect(subjectCalls).toBe(script.length); // the whole script really ran
+    expect(callCount(batches.requeue)).toBe(0);
+  });
+
+  // The finding-2 shape, which must stay fixed. A cohort crossing the threshold together
+  // is thousands of legs, so the per-tick query budget genuinely runs out mid-cohort —
+  // and the budget guard used to `return` out of the method, skipping the bookkeeping
+  // that ran after the loop, so the run counter was never written and the whole cohort
+  // was spared FOREVER. Now the charge is the spare, in the same two lines, so no exit
+  // can step over it.
+  it("keeps the threshold's verdict for convictions the query BUDGET never reached, while a leg inside the budget still reaches its cap", async () => {
+    // Derived, not hardcoded: re-deriving the operator's chunk figure must not quietly
+    // take this fixture out of the >budget regime it exists to exercise.
+    const COUNT = MAX_MEMBER_QUERIES_PER_TICK * MAX_KEYS_PER_POLL + 1;
+    const subject = placedPilingUp(COUNT, 45 * 60_000, 0);
+    const batches = makeBatches([], subject.entries);
+    const mempoolMemberFn: MemberFn = vi.fn(async () => {
+      throw new Error("all sources failed");
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(subject.keys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+
+    const beyondBudget = COUNT - 1; // the one leg in the chunk the budget never funds
+
+    await filler.tick();
+    // The budget really was exhausted, or this fixture is not in the regime at all.
+    expect(callCount(mempoolMemberFn)).toBe(MAX_MEMBER_QUERIES_PER_TICK);
+    // Nothing was ASKED about it, so there is no silence to respect: today's threshold
+    // verdict stands from the very first tick, which is the pre-endpoint behaviour.
+    expect(batches.requeue).toHaveBeenCalledWith("b1", beyondBudget);
+    // A leg the budget did reach is graced instead...
+    expect(batches.requeue).not.toHaveBeenCalledWith("b1", 0);
+    await filler.tick();
+    expect(batches.requeue).not.toHaveBeenCalledWith("b1", 0);
+    // ...and its grace is spent on the third consecutive silence, budget or no budget.
+    await filler.tick();
+    expect(batches.requeue).toHaveBeenCalledWith("b1", 0);
+  });
+
+  // A map keyed by LEG is a map keyed by something unbounded — every leg the fleet has
+  // ever held — where the per-target one was bounded by the fleet size. So the bound is
+  // explicit: an entry survives only while its leg is still CONVICTED, and the pass drops
+  // every other key each time it runs. A leg that has been mined, requeued or swept can
+  // never be convicted under that key again, so keeping its run would be a leak.
+  it("keeps the per-leg silence map bounded: a run survives only while its leg is still convicted", async () => {
+    const COUNT = MAX_KEYS_PER_POLL * 2;
+    const subject = placedPilingUp(COUNT, 45 * 60_000, 0);
+    const batches = makeBatches([], subject.entries);
+    let snapshotKeys = subject.keys;
+    const mempoolMemberFn: MemberFn = vi.fn(async () => {
+      throw new Error("all sources failed");
+    });
+    const filler = new BatchFiller({
+      batches,
+      targets: () => [{ id: "node-a", url: "https://a", pool: "upload" }],
+      mempool: { snapshot: () => snapshotWithKeys(snapshotKeys) },
+      placements: makePlacements(),
+      submitFn: vi.fn(),
+      mempoolMemberFn,
+      clock: () => NOW_MS,
+    });
+    const runs = (filler as unknown as { memberQuerySilentTicks: Map<string, number> })
+      .memberQuerySilentTicks;
+
+    await filler.tick();
+    expect(runs.size).toBe(COUNT); // one run per LEG, not one per target
+
+    // Every leg but the first leaves `placed` — mined, requeued, swept. Their runs leave
+    // with them rather than sitting in the map until the process restarts.
+    vi.mocked(batches.allPlacedAcrossBatches).mockReturnValue([subject.entries[0]!]);
+    await filler.tick();
+    expect(runs.size).toBe(1);
+    expect([...runs.keys()]).toEqual([subject.keys[0]!.requestKey]);
+
+    // And a tick that convicts NOTHING empties it: the leg is still placed, but the
+    // observer reports no key for it, so no question is asked about any leg at all.
+    snapshotKeys = [];
+    await filler.tick();
+    expect(runs.size).toBe(0);
+  });
+
   // THE BUDGET (R3), and it is the design. Convictions can be thousands at batch scale; the
   // membership checks may not scale with them. MAX_MEMBER_QUERIES_PER_TICK is
   // MAX_PLACEMENTS_PER_TICK / MAX_KEYS_PER_MEMBER_QUERY = 500/100 = 5: a tick cannot

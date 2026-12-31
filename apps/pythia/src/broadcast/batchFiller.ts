@@ -100,8 +100,18 @@ const TARGET_STRIKES_PER_TICK = 3;
 const ITEM_STRIKES = 3;
 
 /**
- * Consecutive TICKS in which a target answers no membership query at all before the
- * threshold's verdict stands anyway for the legs placed on it.
+ * Consecutive TICKS in which no membership answer names a given LEG before the threshold's
+ * verdict stands for it anyway.
+ *
+ * Counted PER LEG, on the request key, not per target — see `memberQuerySilentTicks`. A
+ * requeue happens to a leg, so the run that authorises sparing one is the run of silences
+ * about that leg: a node silent about a different chunk each tick has answered about every
+ * leg it was asked about in between, and banking those unrelated silences into one shared
+ * run requeued legs the node had just reported `pending`. It also makes the bound LOCAL —
+ * `sparedByNode`'s `catch` consults and charges the same counter in the same two lines
+ * that decide the spare — where the per-target count left it emergent from two counters,
+ * two reconciliation passes and a budget guard, through which three separate review rounds
+ * each found a different route back to permanent amnesty.
  *
  * A failed query is a silence, not an answer, so the chunk is spared — see
  * `sparedByNode`. The question is how long that amnesty may last, and the answer cannot
@@ -124,8 +134,14 @@ const ITEM_STRIKES = 3;
  * continuous silence from a node already given a 10s dial attempt per tick, against a leg
  * that has by then waited out the whole presumed-lost threshold (>= 30 min), so the grace
  * costs under 0.2% of the wait it is added to and the verdict is reached in well under a
- * minute. Consecutive, not cumulative: any answered query clears it, because a node that
- * answers has proved it answers.
+ * minute. Consecutive, not cumulative: an answer NAMING THAT LEG clears its run, because a
+ * node that answers about a leg has proved it answers about that leg.
+ *
+ * Applies to SILENCE only. A `pending` answer spares its leg every tick, indefinitely, and
+ * must: the node is saying it holds the transaction, so requeueing it duplicates a healthy
+ * leg into a second mempool — the re-offering signature that OOM-killed a partner's node,
+ * and the exact outcome this endpoint exists to prevent. Capping a `pending` spare would
+ * not bound a loss, it would manufacture one.
  */
 const MEMBER_QUERY_SILENT_TICKS = 3;
 
@@ -322,14 +338,27 @@ export class BatchFiller {
    * appear only for items that have failed, are deleted on success, and the whole map is
    * cleared by the hourly prune. See {@link ITEM_STRIKES}. */
   private readonly itemStrikes = new Map<string, number>();
-  /** Consecutive TICKS in which a target answered no membership query, by target id —
+  /** Consecutive TICKS in which no membership answer named this LEG, by REQUEST KEY —
    * the bound on the amnesty a silence buys (see {@link MEMBER_QUERY_SILENT_TICKS}).
-   * Entries appear only for a target that has failed to answer and are DELETED the moment
-   * it answers one, so the map is bounded by the fleet size.
+   *
+   * Keyed on the leg, NOT on the target, and that is the whole mechanism rather than a
+   * detail of it. A requeue happens to a leg, so the run that authorises sparing one must
+   * be the run of silences about THAT leg: `sparedByNode`'s `catch` reads and writes this
+   * entry in the same two lines that decide the spare, so no budget guard, early return,
+   * loop restructure or set-membership subtlety can separate the spare from its charge.
+   * The per-target count it replaces made the bound EMERGENT from two counters, two
+   * reconciliation loops and a budget guard, and three separate review passes each found
+   * the same permanent amnesty by a different route through them.
+   *
+   * BOUNDED by {@link sparedByNode}'s opening pass, which drops every key that is not
+   * convicted in the tick it is running: a leg that has been mined, requeued or swept can
+   * never be convicted under that key again, so its run leaves with it. Without that the
+   * map would be keyed by something unbounded — every leg the fleet has ever held — where
+   * the per-target map was bounded by the fleet size.
    *
    * Deliberately NOT cleared by the hourly prune, unlike {@link itemStrikes} right above:
    * that map is cleared to RETRY a deferred row hourly, whereas clearing this one would
-   * hand a node that has never answered a fresh amnesty every hour — re-opening, once an
+   * hand a leg nobody can answer for a fresh amnesty every hour — re-opening, once an
    * hour forever, exactly the silent loss the bound exists to close. */
   private readonly memberQuerySilentTicks = new Map<string, number>();
 
@@ -399,14 +428,17 @@ export class BatchFiller {
    * re-offering on silence duplicates up to a whole cohort of healthy legs into
    * second mempools, which is the failure that has actually happened.
    *
-   * The amnesty is BOUNDED at {@link MEMBER_QUERY_SILENT_TICKS} consecutive ticks,
-   * and that bound is not a detail: the only host that can answer is the suspect node
-   * itself, so a permanent amnesty is a permanently un-requeued leg on a node nobody
+   * A SILENCE amnesty is BOUNDED at {@link MEMBER_QUERY_SILENT_TICKS} consecutive ticks
+   * PER LEG, and that bound is not a detail: the only host that can answer is the suspect
+   * node itself, so a permanent amnesty is a permanently un-requeued leg on a node nobody
    * can reach, left `placed` where `sweepExpired` never looks until the 7-day prune
    * deletes it. Past the bound the threshold's own verdict stands, which is exactly
    * today's behaviour — the fail-safe the design demands of every endpoint here. The
    * STRANDED branch only covers the day an operator takes the node out of the fleet,
-   * which may never come.
+   * which may never come. A `pending` amnesty is NOT bounded and must not be: see
+   * {@link MEMBER_QUERY_SILENT_TICKS}. The invariant the cap states, in one sentence, is
+   * that no leg is spared for silence more than that many consecutive ticks — which is
+   * why the counter lives on the leg, in the `catch`, beside the spare it authorises.
    *
    * Bounded by {@link MAX_MEMBER_QUERIES_PER_TICK}, chunked at
    * {@link MAX_KEYS_PER_MEMBER_QUERY}, and SEQUENTIAL like the poll's chunks — these
@@ -418,6 +450,21 @@ export class BatchFiller {
     targets: Array<{ id: string; url: string }>,
   ): Promise<Set<string>> {
     const spared = new Set<string>();
+    // THE BOUND on `memberQuerySilentTicks`, and it runs before every early return below
+    // so no pass can skip it. A run is only ever consulted for a leg this pass is about to
+    // ask about, so a key that is not convicted HERE is dead weight: the leg has been
+    // mined, requeued or swept and can never be convicted under that key again. Dropping
+    // it now also gives a leg that comes back later (requeued, re-placed, convicted again
+    // on another node) the full fresh grace it is owed rather than a stale run.
+    //
+    // The residual: a tick with NOTHING placed at all does not reach this method (step 5
+    // skips the whole block), so the map can hold the previous pass's keys until any
+    // placed row exists again. That is a BOUND, not growth — its size can never exceed the
+    // convictions of the most recent pass, itself bounded by the placed backlog.
+    const convictedKeys = new Set(convicted.map((row) => row.requestKey));
+    for (const requestKey of this.memberQuerySilentTicks.keys()) {
+      if (!convictedKeys.has(requestKey)) this.memberQuerySilentTicks.delete(requestKey);
+    }
     const memberFn = this.mempoolMemberFn;
     if (!memberFn || convicted.length === 0) return spared;
     const fetchImpl = this.fetchImpl ?? globalThis.fetch;
@@ -448,21 +495,15 @@ export class BatchFiller {
       groups.set(groupKey, group);
     }
 
-    // Which targets answered at least one query this tick, and which only ever threw. A
-    // target is charged ONE silent tick, not one per chunk: the silence is a property of
-    // the node, and a target with five chunks would otherwise burn its whole amnesty
-    // inside a single tick. Any answer at all clears it.
-    const answered = new Set<string>();
-    const silent = new Set<string>();
-
     let budget = MAX_MEMBER_QUERIES_PER_TICK;
-    // Labelled, so running out of budget leaves the LOOP and still runs the silent-tick
-    // reconciliation below. It used to `return spared` from the method, which skipped
-    // that bookkeeping entirely — so a silent target holding more convictions than the
-    // budget can ask about never had its run counter written, recomputed it as 0 + 1 = 1
-    // every tick, and was spared FOREVER. That is the permanent amnesty this bound exists
-    // to close, reappearing one regime up, in precisely the regime the bound is for: a
-    // cohort crossing the threshold together is thousands of legs, not five chunks.
+    // Labelled rather than a bare `return spared`, which is what it used to be: that
+    // return skipped the per-target bookkeeping that ran after this loop, so a silent
+    // target holding more convictions than the budget can ask about never had its run
+    // counter written, recomputed it as 0 + 1 = 1 every tick, and was spared FOREVER.
+    // Nothing runs after the loop any more — the charge now happens in the `catch`, where
+    // no exit can step over it — but the single exit point is kept so that a step added
+    // after this loop cannot be skipped by the budget again, which is the mistake, not
+    // the line it was made on.
     budgeted: for (const group of groups.values()) {
       for (let i = 0; i < group.rows.length; i += MAX_KEYS_PER_MEMBER_QUERY) {
         // Out of budget: every remaining conviction keeps the threshold's verdict, which
@@ -482,44 +523,32 @@ export class BatchFiller {
             group.chainId,
             fetchImpl,
           );
-          answered.add(group.target.id);
           for (const row of chunk) {
+            // The node ANSWERED about this leg — either verdict, `pending` or not — so its
+            // silence run is over, not paused: the run has to be CONSECUTIVE, because a
+            // node that answers about a leg has proved it answers about that leg. Cleared
+            // before the verdict is read, because an `unknown` answer is still an answer.
+            this.memberQuerySilentTicks.delete(row.requestKey);
+            // And a `pending` spare is NOT capped, at any tick count: the node says it is
+            // holding the transaction, so requeueing it duplicates a healthy leg into a
+            // second mempool. Only the `catch` below is bounded, because only silence is
+            // the absence of an answer.
             if (memberships.get(row.requestKey) === "pending") spared.add(row.requestKey);
           }
         } catch {
-          silent.add(group.target.id);
-          // Spared only while this target still has grace. Computed against what the
-          // count WILL be once this tick is charged below, so every chunk of the same
-          // target gets the same answer within a tick.
-          const silentTicks = (this.memberQuerySilentTicks.get(group.target.id) ?? 0) + 1;
-          if (silentTicks < MEMBER_QUERY_SILENT_TICKS) {
-            for (const row of chunk) spared.add(row.requestKey);
+          for (const row of chunk) {
+            // Charged and consulted on THIS LEG, in these two lines. The counter that
+            // bounds the spare and the spare itself cannot be separated by any control
+            // flow, which is the point of counting here rather than per target: a leg is
+            // spared for silence for at most MEMBER_QUERY_SILENT_TICKS consecutive ticks,
+            // full stop, and the bound no longer has to EMERGE from reconciliation passes
+            // that three review rounds each found a way around.
+            const silentTicks = (this.memberQuerySilentTicks.get(row.requestKey) ?? 0) + 1;
+            this.memberQuerySilentTicks.set(row.requestKey, silentTicks);
+            if (silentTicks < MEMBER_QUERY_SILENT_TICKS) spared.add(row.requestKey);
           }
         }
       }
-    }
-
-    // A tick in which this target went silent AT ALL is a silent tick for it, even if
-    // other chunks of the same target answered. Keying the charge on "answered at all"
-    // instead meant a target that answered chunk 1 and timed out on chunk 2 was skipped
-    // here AND cleared below, every tick -- so the thrown chunk's legs were spared
-    // forever and lost silently, the same permanent amnesty MEMBER_QUERY_SILENT_TICKS
-    // exists to bound, one axis over. A node under memory pressure answers some requests
-    // and times out others; that is the shape this was written for, not an exotic case.
-    //
-    // It also makes the catch's own arithmetic true: it spares against `stored + 1`,
-    // which is only what this tick WILL be charged if the charge is unconditional.
-    for (const targetId of silent) {
-      this.memberQuerySilentTicks.set(
-        targetId,
-        (this.memberQuerySilentTicks.get(targetId) ?? 0) + 1,
-      );
-    }
-    // Consecutive, so a CLEAN tick -- answered with no silence anywhere -- wipes the run
-    // rather than pausing it. A tick with any silence cannot be clean by definition.
-    for (const targetId of answered) {
-      if (silent.has(targetId)) continue;
-      this.memberQuerySilentTicks.delete(targetId);
     }
 
     return spared;
