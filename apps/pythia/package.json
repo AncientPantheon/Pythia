@@ -21,12 +21,12 @@
     "@ancientpantheon/khronoton-core": "^0.37.7",
     "@ancientpantheon/pythia-client": "*",
     "@hono/node-server": "^2.0.0",
-    "@noble/curves": "^1.9.7",
+    "@noble/curves": "1.9.7",
     "@noble/hashes": "^1.8.0",
     "@ouronet/dalos-crypto": "^4.5.1",
-    "@ouronet/ouronet-core": "^5.5.0",
+    "@ouronet/ouronet-core": "^4.6.0 || >=5.4.2",
     "@ouronet/talos-registry": "^2.27.0",
-    "@stoachain/kadena-stoic-legacy": "^4.4.0",
+    "@stoachain/kadena-stoic-legacy": ">=4.4.0",
     "@stoachain/stoa-core": "^4.4.0",
     "archiver": "^8.0.0",
     "better-sqlite3": "^12.11.1",
@@ -34,7 +34,7 @@
     "hono": "^4.12.0",
     "jose": "^5.9.6",
     "libsodium-wrappers": "^0.8.4",
-    "lucide-react": "^1.25.0"
+    "lucide-react": ">=0.400.0"
   },
   "license": "UNLICENSED",
   "devDependencies": {

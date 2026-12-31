@@ -20,11 +20,13 @@
     "clean": "npm run clean --workspaces"
   },
   "devDependencies": {
-    "@ouronet/ouronet-core": "^5.5.0",
-    "@stoachain/kadena-stoic-legacy": "^4.4.0",
-    "@stoachain/stoa-core": "^4.4.0",
+    "@ouronet/ouronet-core": "^4.6.0 || >=5.4.2",
+    "@stoachain/kadena-stoic-legacy": ">=4.4.0",
+    "@stoachain/stoa-core": ">=4.4.0",
     "@types/node": "^22.10.0",
+    "@types/semver": "^7.7.1",
     "rimraf": "^6.0.1",
+    "semver": "^7.8.5",
     "typescript": "^5.7.2",
     "vitest": "^4.1.0"
   },
